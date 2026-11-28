@@ -35,6 +35,7 @@ from proxlb.models.calculations import Calculations
 from proxlb.models.balancing import Balancing
 from proxlb.models.pools import Pools
 from proxlb.models.power_management import PowerManagement
+from proxlb.models.lxc_autoscale import LxcAutoscale
 from proxlb.models.ha_rules import HaRules
 from proxlb.models.ha_status import HaStatus
 from proxlb.utils.helper import Helper, NodeUnavailableError
@@ -115,6 +116,9 @@ while True:
         ha_rules = HaRules.get_ha_rules(proxmox_api, meta)
         guests = Guests.get_guests(proxmox_api, pools, ha_rules, nodes, proxlb_config)
         Guests.apply_maintenance_override(guests, nodes, proxlb_config)
+        # Optional vertical autoscaling of LXC containers (cores/memory), before
+        # the groups are built so that balancing uses the new sizes
+        LxcAutoscale.run(proxmox_api, guests, nodes, proxlb_config, cli_args.dry_run)
         groups = Groups.get_groups(guests, nodes)
 
         # Merge obtained objects from the Proxmox cluster for further usage
