@@ -47,7 +47,7 @@ import yaml
 
 Json = dict[str, Any]
 
-AGENT_VERSION = "1.2.0"
+AGENT_VERSION = "1.3.0"
 STATUS_MARKER = "<!--proxlb-status:"
 TAG_CMD_DRYRUN = "proxlb-cmd-dryrun"
 TAG_CMD_RUN = "proxlb-cmd-run"
@@ -56,6 +56,8 @@ TLS_RELAX_DIR = Path(__file__).resolve().parent / "tls-relax"
 DESCRIPTION_LIMIT = 7800          # PVE limits the description to 8 KiB
 HEARTBEAT_SECONDS = 300
 MAX_MOVES = 80
+MAX_AUTOSCALE_CTS = 60             # containers shown in the LXC autoscale panel
+MAX_AUTOSCALE_HISTORY = 15         # applied autoscale changes kept over runs
 
 log = logging.getLogger("proxlb-agent")
 
@@ -142,9 +144,35 @@ def cluster_degraded(resources: list[Json], ignore_nodes: list[str]) -> Optional
     return "; ".join(reasons) or None
 
 
+def build_autoscale(data: Optional[Json], finished: int, history: Optional[list[Any]] = None) -> Optional[Json]:
+    """Compact LXC autoscale block for the GUI (see proxlb-gui.js).
+
+    c: [vmid, name, node, tier, cores, min_cores, max_cores, cpu%, memory_mb,
+        min_memory, max_memory, memory%, [cpu_lo, cpu_hi], [mem_lo, mem_hi]]
+    p: planned/performed actions of the last run [vmid, name, resource, old, new, applied, reason]
+    h: applied actions over the last runs [ts, vmid, name, resource, old, new]
+    """
+    report = (data or {}).get("autoscale") or {}
+    history = list(history or [])
+    if not report.get("enabled"):
+        return {"on": 0, "h": history[-MAX_AUTOSCALE_HISTORY:]} if history else None
+    cts = [[c.get("vmid"), c.get("name"), c.get("node"), c.get("tier"), c.get("cores"),
+            c.get("min_cores"), c.get("max_cores"), c.get("cpu_percent"), c.get("memory_mb"),
+            c.get("min_memory"), c.get("max_memory"), c.get("memory_percent"),
+            c.get("cpu_thresholds"), c.get("memory_thresholds")]
+           for c in report.get("containers") or []]
+    planned = [[a.get("vmid"), a.get("guest"), a.get("resource"), a.get("old"), a.get("new"),
+                1 if a.get("applied") else 0, a.get("reason")]
+               for a in report.get("actions") or []]
+    history += [[finished, a[0], a[1], a[2], a[3], a[4]] for a in planned if a[5]]
+    return {"on": 1, "dry": 1 if report.get("dry_run") else 0, "n": len(cts),
+            "c": cts[:MAX_AUTOSCALE_CTS], "p": planned[:MAX_AUTOSCALE_CTS],
+            "h": history[-MAX_AUTOSCALE_HISTORY:]}
+
+
 def build_status(data: Optional[Json], log_lines: list[str], *, dry_run: bool,
                  trigger: str, started: int, finished: int, rc: int,
-                 cfg: Json) -> Json:
+                 cfg: Json, autoscale_history: Optional[list[Any]] = None) -> Json:
     balancing = cfg.get("balancing") or {}
     status: dict[str, Any] = {
         "v": 1,
@@ -167,6 +195,9 @@ def build_status(data: Optional[Json], log_lines: list[str], *, dry_run: bool,
         "ok": False,
         "error": None,
     }
+    autoscale = build_autoscale(data, finished, autoscale_history)
+    if autoscale:
+        status["as"] = autoscale
     errors = [ln for ln in log_lines if " - CRITICAL - " in ln or " - ERROR - " in ln]
     if data is None:
         status["error"] = (errors[-1].split(" - ", 3)[-1] if errors
@@ -241,6 +272,13 @@ def render_description(status: Json) -> str:
     text = build(st)
     while len(text.encode("utf-8")) > DESCRIPTION_LIMIT and st.get("moves"):
         st["moves"] = st["moves"][: max(len(st["moves"]) // 2, 0)]
+        text = build(st)
+    while len(text.encode("utf-8")) > DESCRIPTION_LIMIT and (st.get("as") or {}).get("c"):
+        autoscale = dict(st["as"])
+        autoscale["c"] = autoscale["c"][: len(autoscale["c"]) // 2]
+        autoscale["p"] = autoscale.get("p", [])[: len(autoscale["c"])]
+        autoscale["h"] = autoscale.get("h", [])[-5:]
+        st["as"] = autoscale
         text = build(st)
     if len(text.encode("utf-8")) > DESCRIPTION_LIMIT:
         st["nodes"] = {}
@@ -447,8 +485,10 @@ class Agent:
         if data is not None:
             (self.state_dir / "last-run.json").write_text(json.dumps(data, indent=2))
 
+        history = (self.status.get("as") or {}).get("h") or []
         self.status = build_status(data, log_lines, dry_run=dry_run, trigger=trigger,
-                                   started=started, finished=now_ts(), rc=rc, cfg=self.cfg)
+                                   started=started, finished=now_ts(), rc=rc, cfg=self.cfg,
+                                   autoscale_history=history)
         self.status["paused"] = self.paused
         self.save_status()
         log.info("ProxLB run finished: ok=%s moves=%s", self.status["ok"], self.status["moves_total"])

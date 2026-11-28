@@ -35,12 +35,28 @@ const status = {
   ],
   moves_total: 3, guests: 27, ignored: 2, ok: true, error: null,
   auto: true, next_run: now + 2100, hb: now - 20, ctid: 120,
+  as: {
+    on: 1, dry: 0, n: 4,
+    c: [
+      [131, 'grafana', 'pve1', 'default', 2, 1, 4, 62, 2048, 512, null, 58, [20, 80], [20, 80]],
+      [140, 'postgres', 'pve2', 'databases', 4, 2, 8, 44, 8192, 4096, 16384, 71, [20, 70], [20, 85]],
+      [141, 'nginx-proxy', 'pve3', 'default', 1, 1, 4, 12, 512, 512, null, 34, [20, 80], [20, 80]],
+      [150, 'jellyfin', 'pve2', 'media', 6, 2, 8, 88, 6144, 2048, 16384, 83, [20, 85], [20, 85]],
+    ],
+    p: [[131, 'grafana', 'cores', 1, 2, 1, 'cpu 93.1% > 80%'], [150, 'jellyfin', 'memory', 4096, 6144, 1, 'memory 91.2% > 85%']],
+    h: [[now - 86400, 141, 'nginx-proxy', 'memory', 1024, 512], [now - 1480, 131, 'grafana', 'cores', 1, 2],
+        [now - 1480, 150, 'jellyfin', 'memory', 4096, 6144]],
+  },
 };
 const resources = [
   { type: 'node', node: 'pve1', status: 'online', cpu: 0.352, maxcpu: 16, mem: 52.3e9, maxmem: 64e9, disk: 22e9, maxdisk: 100e9 },
   { type: 'node', node: 'pve2', status: 'online', cpu: 0.187, maxcpu: 16, mem: 28.6e9, maxmem: 64e9, disk: 31e9, maxdisk: 100e9 },
   { type: 'node', node: 'pve3', status: 'online', cpu: 0.124, maxcpu: 12, mem: 12.6e9, maxmem: 32e9, disk: 18e9, maxdisk: 100e9 },
   { type: 'lxc', vmid: 120, node: 'pve2', name: 'proxlb', status: 'running', hastate: 'started', tags: 'proxlb;plb_ignore_vm;proxlb-active' },
+  { type: 'lxc', vmid: 131, node: 'pve1', name: 'grafana', status: 'running', cpu: 0.47, maxcpu: 2, mem: 1.21e9, maxmem: 2147483648 },
+  { type: 'lxc', vmid: 140, node: 'pve2', name: 'postgres', status: 'running', cpu: 0.41, maxcpu: 4, mem: 6.1e9, maxmem: 8589934592 },
+  { type: 'lxc', vmid: 141, node: 'pve3', name: 'nginx-proxy', status: 'running', cpu: 0.09, maxcpu: 1, mem: 0.18e9, maxmem: 536870912 },
+  { type: 'lxc', vmid: 150, node: 'pve2', name: 'jellyfin', status: 'running', cpu: 0.86, maxcpu: 6, mem: 5.4e9, maxmem: 6442450944 },
 ];
 // ?degraded : pve1 has failed, HA restarted its guests elsewhere, ProxLB pauses
 const degraded = location.search.indexOf('degraded') !== -1;
