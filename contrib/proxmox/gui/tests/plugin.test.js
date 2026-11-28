@@ -46,7 +46,7 @@ function makeView(classes, overrides) {
         setDisabled(v) { this.disabled = v; }, setIconCls() {}, setTooltip() {}, setText(t) { this.text = t; },
     });
     const me = Object.assign(Object.create(classes['PVE.dc.ProxLBView']), {
-        nodeStore: mkStore(), moveStore: mkStore(), summary: { setHtml(h) { this.html = h; } },
+        nodeStore: mkStore(), moveStore: mkStore(), scaleStore: mkStore(), summary: { setHtml(h) { this.html = h; } },
         btnPreview: mkBtn(), btnRun: mkBtn(), btnAuto: mkBtn(), btnCt: mkBtn(),
         status: statusJson(),
         ct: { vmid: 120, node: 'pve1', status: 'running', name: 'proxlb', hastate: 'started' },
@@ -57,7 +57,7 @@ function makeView(classes, overrides) {
             { type: 'qemu', node: 'pve1', status: 'running' },
         ],
     }, overrides || {});
-    me.down = () => ({ setTitle(t) { me.movesTitle = t; } });
+    me.down = (sel) => ({ title: '', setTitle(t) { if (sel === '#autoscale') { me.scaleTitle = t; } else { me.movesTitle = t; } } });
     return me;
 }
 const text = (html) => html.replace(/<[^>]+>/g, '');
@@ -172,7 +172,7 @@ test('no run yet: no fake verdict, threshold or "balanced" claim', () => {
     const me = makeView(classes, { ct: anchor, status: null, ctTags: ['proxlb', 'proxlb-active'] });
     me.status = {};
     let refreshed = false;
-    me.down = () => ({ setTitle(t) { me.movesTitle = t; }, getView: () => ({ refresh() { refreshed = true; } }) });
+    me.down = (sel) => ({ setTitle(t) { if (sel === '#moves') { me.movesTitle = t; } }, getView: () => ({ refresh() { refreshed = true; } }) });
     me.render_();
     const s = text(me.summary.html);
     assert.match(s, /waiting for agent/);
@@ -183,6 +183,43 @@ test('no run yet: no fake verdict, threshold or "balanced" claim', () => {
     assert.strictEqual(me.movesTitle, 'Migrations of the last run - no run yet');
     // view.refresh() before the grid has a size blanks the whole tab on ExtJS
     assert.strictEqual(refreshed, false);
+});
+
+test('LXC autoscale panel: live values, last change, planned changes', () => {
+    const { classes } = loadPlugin();
+    const as = {
+        on: 1, dry: 0, n: 2,
+        c: [[101, 'web1', 'pve1', 'default', 1, 1, 4, 91, 1024, 512, null, 92, [20, 80], [20, 80]],
+            [110, 'db1', 'pve2', 'databases', 4, 2, 8, 30, 4096, 4096, 16384, 40, [20, 70], [20, 85]]],
+        p: [[101, 'web1', 'cores', 1, 2, 1, 'cpu 91.0% > 80%'], [110, 'db1', 'memory', 4096, 6000, 0, 'memory 90% > 85%']],
+        h: [[now() - 120, 101, 'web1', 'cores', 1, 2]],
+    };
+    const me = makeView(classes, { status: statusJson({ as: as }) });
+    me.resources = me.resources.concat([
+        { type: 'lxc', vmid: 101, node: 'pve1', status: 'running', cpu: 0.5, maxcpu: 2, mem: 512 * 1048576, maxmem: 2048 * 1048576 },
+    ]);
+    me.render_();
+    const rows = me.scaleStore.data;
+    assert.strictEqual(rows.length, 2);
+    assert.strictEqual(rows[0].cores, 2);           // live value from /cluster/resources
+    assert.strictEqual(rows[0].cpu, 50);
+    assert.strictEqual(rows[0].mem, 2048);
+    assert.strictEqual(rows[0].memPct, 25);
+    assert.match(text(rows[0].change), /cores 1 → 2|cores 1 &rarr; 2/);
+    assert.strictEqual(rows[1].cores, 4);           // no live data: value of the last run
+    assert.match(text(rows[1].change), /failed/);   // not applied outside dry-run
+    assert.match(me.scaleTitle, /active - 2 container\(s\), 1 change\(s\) in the last run/);
+    assert.match(text(me.summary.html), /LXC autoscale: on 2 container\(s\) .* last change: web1 cores 1/);
+    const PLB = makeView(classes).__proto__ && loadPlugin().ctx.PVE.ProxLB;
+    assert.strictEqual(PLB.fmtMB(2048), '2 GiB');
+    assert.strictEqual(PLB.fmtMB(1536), '1.5 GiB');
+    assert.strictEqual(PLB.fmtMB(512), '512 MiB');
+
+    const off = makeView(classes);
+    off.render_();
+    assert.strictEqual(off.scaleStore.data.length, 0);
+    assert.match(off.scaleTitle, /LXC autoscale - off/);
+    assert.doesNotMatch(text(off.summary.html), /LXC autoscale/);
 });
 
 test('plugin never refreshes grid views itself (blank-tab bug)', () => {

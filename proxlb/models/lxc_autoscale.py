@@ -16,7 +16,7 @@ import json
 import math
 import os
 import time
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel
 from proxlb.utils.config_parser import Config
 from proxlb.utils.logger import SystemdLogger
@@ -64,6 +64,7 @@ class ScaleAction(BaseModel):
     usage_percent: float
     tier: str
     reason: str
+    applied: bool = False
 
 
 class AutoscaleState(BaseModel):
@@ -214,6 +215,44 @@ class LxcAutoscale:
         return actions
 
     @staticmethod
+    def build_report(proxlb_config: Config, guests: dict[str, ProxLbData.Guest], actions: list[ScaleAction],
+                     dry_run: bool = False) -> dict[str, Any]:
+        """
+        Summary of the autoscaling for the JSON output (-j) and the GUI: the
+        containers in scope with their size, usage and limits, plus the actions.
+        """
+        config = proxlb_config.lxc_autoscale
+        report: dict[str, Any] = {"enabled": config.enable, "dry_run": dry_run or config.dry_run,
+                                  "containers": [], "actions": []}
+        if not config.enable:
+            return report
+        for guest in sorted(guests.values(), key=lambda g: g.id):
+            if guest.type != Config.GuestType.Ct:
+                continue
+            limits = LxcAutoscale.resolve_limits(config, guest)
+            if limits is None:
+                continue
+            memory_mb = int(guest.memory.total // MB)
+            report["containers"].append({
+                "vmid": guest.id,
+                "name": guest.name,
+                "node": guest.node_current,
+                "tier": limits.tier,
+                "cores": int(guest.cpu.total),
+                "cpu_percent": round(guest.cpu.used * 100, 1),
+                "memory_mb": memory_mb,
+                "memory_percent": round(guest.memory.used / guest.memory.total * 100, 1) if guest.memory.total else 0.0,
+                "min_cores": limits.min_cores,
+                "max_cores": limits.max_cores,
+                "min_memory": limits.min_memory,
+                "max_memory": limits.max_memory,
+                "cpu_thresholds": [limits.cpu_lower_threshold, limits.cpu_upper_threshold],
+                "memory_thresholds": [limits.memory_lower_threshold, limits.memory_upper_threshold],
+            })
+        report["actions"] = [action.model_dump() for action in actions]
+        return report
+
+    @staticmethod
     def load_state(path: str) -> AutoscaleState:
         try:
             with open(path, "r", encoding="utf-8") as state_file:
@@ -266,6 +305,7 @@ class LxcAutoscale:
             except Exception as error:  # pylint: disable=broad-except
                 logger.error(f"{prefix}: changing {action.resource} of {action.guest} ({action.vmid}) failed: {error}")
                 continue
+            action.applied = True
             state.last_change[str(action.vmid)] = now
             guest = guests.get(action.guest)
             if guest is not None:
