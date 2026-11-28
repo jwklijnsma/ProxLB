@@ -142,6 +142,45 @@ class TestAgentHelpers(unittest.TestCase):
         self.assertEqual(parsed["moves_total"], 500)
 
 
+AUTOSCALE_DATA = {
+    "nodes": {}, "guests": {},
+    "autoscale": {
+        "enabled": True, "dry_run": False,
+        "containers": [{"vmid": 101, "name": "web1", "node": "pve1", "tier": "default", "cores": 2,
+                        "cpu_percent": 91.0, "memory_mb": 1900, "memory_percent": 48.0,
+                        "min_cores": 1, "max_cores": 4, "min_memory": 512, "max_memory": None,
+                        "cpu_thresholds": [20, 80], "memory_thresholds": [20, 80]}],
+        "actions": [{"guest": "web1", "vmid": 101, "node": "pve1", "resource": "cores", "old": 1, "new": 2,
+                     "usage_percent": 91.0, "tier": "default", "reason": "cpu 91.0% > 80%", "applied": True}],
+    },
+}
+
+
+class TestAutoscaleStatus(unittest.TestCase):
+    def test_disabled_gives_no_block(self) -> None:
+        st = agent.build_status(PROXLB_DATA, [], dry_run=True, trigger="gui",
+                                started=1, finished=2, rc=0, cfg=CFG)
+        self.assertNotIn("as", st)
+
+    def test_block_and_history(self) -> None:
+        st = agent.build_status(AUTOSCALE_DATA, [], dry_run=False, trigger="schedule", started=1,
+                                finished=50, rc=0, cfg=CFG, autoscale_history=[[10, 102, "db1", "memory", 512, 1024]])
+        block = st["as"]
+        self.assertEqual(block["on"], 1)
+        self.assertEqual(block["dry"], 0)
+        self.assertEqual(block["c"][0][:5], [101, "web1", "pve1", "default", 2])
+        self.assertEqual(block["p"], [[101, "web1", "cores", 1, 2, 1, "cpu 91.0% > 80%"]])
+        self.assertEqual(block["h"], [[10, 102, "db1", "memory", 512, 1024], [50, 101, "web1", "cores", 1, 2]])
+
+    def test_limit_trims_autoscale(self) -> None:
+        data = json.loads(json.dumps(AUTOSCALE_DATA))
+        data["autoscale"]["containers"] = data["autoscale"]["containers"] * 60
+        st = agent.build_status(data, [], dry_run=False, trigger="schedule", started=1, finished=2, rc=0, cfg=CFG)
+        st["moves"] = [[i, "x" * 40, "vm", "pve-node-long-name", "pve-node-other"] for i in range(200)]
+        text = agent.render_description(st)
+        self.assertLessEqual(len(text.encode("utf-8")), agent.DESCRIPTION_LIMIT)
+
+
 class TestClusterDegraded(unittest.TestCase):
     def test_healthy(self) -> None:
         self.assertIsNone(agent.cluster_degraded(HEALTHY, []))

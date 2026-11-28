@@ -180,3 +180,17 @@ def test_run_dry_run_and_disabled(tmp_path: Path) -> None:
     assert len(actions) == 2 and api.calls == [] and guest.cpu.total == 1
     assert not (tmp_path / "as.json").exists()
     assert LxcAutoscale.run(api, {"ct1": guest}, _nodes(), _proxlb_config(tmp_path, enable=False)) == []  # type: ignore[arg-type]
+
+
+def test_build_report(tmp_path: Path) -> None:
+    guest = _ct("ct1", 101, cores=1, cpu_percent=95, memory_mb=1024, used_mb=950)
+    other = _ct("ct2", 999, cores=1, cpu_percent=95, memory_mb=1024, used_mb=950)
+    proxlb_config = _proxlb_config(tmp_path)
+    actions = LxcAutoscale.run(FakeApi(), {"ct1": guest, "ct2": other}, _nodes(), proxlb_config)  # type: ignore[arg-type]
+    report = LxcAutoscale.build_report(proxlb_config, {"ct1": guest, "ct2": other}, actions)
+    assert report["enabled"] is True and report["dry_run"] is False
+    assert [c["vmid"] for c in report["containers"]] == [101]
+    assert report["containers"][0]["cores"] == 2 and report["containers"][0]["max_cores"] == 4
+    assert [(a["resource"], a["applied"]) for a in report["actions"]] == [("cores", True), ("memory", True)]
+    disabled = _proxlb_config(tmp_path, enable=False)
+    assert LxcAutoscale.build_report(disabled, {"ct1": guest}, []) == {"enabled": False, "dry_run": False, "containers": [], "actions": []}
