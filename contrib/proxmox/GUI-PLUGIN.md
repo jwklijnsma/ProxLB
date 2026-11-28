@@ -310,6 +310,7 @@ shows **"ProxLB runs on mgmt01 - external"**.
 Requirements and notes:
 - **Network:** the ProxLB machine must reach every node on **TCP 8006**. Nothing has to connect *to* the ProxLB machine.
 - **Node failure:** the agent tries every node in `proxmox_api.hosts`, so it keeps working when one node is down.
+- **LXC autoscale** (`lxc_autoscale` in `proxlb.yaml`): run `proxlb-external --rotate-token --vmid <VMID> --ct <CTID> --autoscale` once. It updates ProxLB in the container and gives the API user `VM.Config.CPU` and `VM.Config.Memory`.
 - **New token** (e.g. after a leak): `proxlb-external --rotate-token --vmid <VMID>`, then run `install-agent.sh --bundle ...` again. With `--ct <CTID>` or `--ssh <host>` added, it does both steps in one go.
 - **Remove the agent:** `install-agent.sh --uninstall` turns `proxlb.service` back on. Then remove the anchor VM: `qm set <VMID> --protection 0 && ha-manager remove vm:<VMID> && qm destroy <VMID>`.
 

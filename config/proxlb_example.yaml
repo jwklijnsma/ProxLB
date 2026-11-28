@@ -108,6 +108,16 @@ service:
     format: hours
   log_level: INFO
 
+# Optional: vertical LXC autoscaling (cores/memory), see docs/03_configuration.md "LXC Autoscale".
+# The API user needs VM.Config.CPU and VM.Config.Memory.
+# lxc_autoscale:
+#   enable: False
+#   dry_run: True                   # Only log decisions
+#   lxc_containers: [101]           # or tag containers with plb_autoscale / plb_autoscale_<tier>
+#   defaults: {max_cores: 4, min_memory: 512}
+#   tiers:
+#     databases: {lxc_containers: [110], min_cores: 2, max_cores: 8, min_memory: 4096}
+
 # Optional, experimental: power management (standby of nodes on low load, Wake-on-LAN on high load)
 # See docs/03_configuration.md "Power Management (experimental)".
 # power_management:

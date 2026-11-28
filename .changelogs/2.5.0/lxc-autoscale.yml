@@ -1,0 +1,2 @@
+added:
+  - Add optional vertical LXC autoscaling (`lxc_autoscale`) of CPU cores and memory with thresholds, tiers, tags, host reservation and cooldown (dry-run by default).

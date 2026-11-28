@@ -50,6 +50,7 @@ Usage: $CMD [options]
   --no-gui               do not install the web-interface plugin
   --gui-this-node-only   install the plugin only on this node
   --rotate-token         only create a new API token + bundle for an existing anchor VM
+  --autoscale            also allow ProxLB to change cores/memory of containers (lxc_autoscale)
 
 Connect the ProxLB machine automatically (instead of copying the bundle):
   --ct CTID              ProxLB runs in this LXC container of the cluster (any node)
@@ -75,6 +76,7 @@ EOF
 }
 
 ROTATE=0
+AUTOSCALE=0
 TARGET_CT=""
 TARGET_SSH=""
 CREATE_CT=0
@@ -98,6 +100,7 @@ while [ $# -gt 0 ]; do
         --no-gui) GUI=0 ;;
         --gui-this-node-only) GUI_ALL_NODES=0 ;;
         --rotate-token) ROTATE=1 ;;
+        --autoscale) AUTOSCALE=1 ;;
         --ct) TARGET_CT="$2"; shift ;;
         --ssh) TARGET_SSH="$2"; shift ;;
         --create-ct) CREATE_CT=1 ;;
@@ -264,6 +267,12 @@ fi
 # -------------------------------------------------------------- API access ---
 info "checking Proxmox user $PVE_USER and roles"
 ROLE_PRIVS="Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate"
+# lxc_autoscale changes cores/memory of containers: with --autoscale, or when the
+# role already has these rights (keep them on re-runs), add VM.Config.CPU/Memory.
+if [ "$AUTOSCALE" = 1 ] || pveum role list --output-format json \
+        | json_get 'exit(!(grep { $_->{roleid} eq "ProxLB" && ($_->{privs} // "") =~ /VM\.Config\.CPU/ } @$d))'; then
+    ROLE_PRIVS="$ROLE_PRIVS,VM.Config.CPU,VM.Config.Memory"
+fi
 if pveum role list --output-format json | json_get 'exit(!(grep { $_->{roleid} eq "ProxLB" } @$d))'; then
     pveum role modify ProxLB --privs "$ROLE_PRIVS"
 else
