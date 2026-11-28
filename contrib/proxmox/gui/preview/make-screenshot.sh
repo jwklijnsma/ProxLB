@@ -35,7 +35,7 @@ with sync_playwright() as p:
     browser = p.chromium.launch(executable_path=os.environ.get("CHROME") or None,
                                 args=["--allow-file-access-from-files"])
     for name, query in shots.items():
-        page = browser.new_page(viewport={"width": 1400, "height": 640}, device_scale_factor=2)
+        page = browser.new_page(viewport={"width": 1400, "height": 960}, device_scale_factor=2)
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto("file://" + sys.argv[1] + query)

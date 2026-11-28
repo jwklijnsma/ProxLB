@@ -1,0 +1,2 @@
+added:
+  - Add the LXC autoscale report to the JSON output (`autoscale`) and an LXC autoscale panel with live per-container metrics to the Proxmox GUI plugin.

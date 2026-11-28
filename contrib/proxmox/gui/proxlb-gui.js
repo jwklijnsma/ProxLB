@@ -24,7 +24,7 @@
     }
 
     const PLB = {
-        VERSION: '1.3.1',
+        VERSION: '1.4.0',
         TAG_CT: 'proxlb',
         TAG_ACTIVE: 'proxlb-active',
         TAG_CMD_DRYRUN: 'proxlb-cmd-dryrun',
@@ -93,6 +93,26 @@
                 '<span style="min-width:44px;text-align:right">' + p.toFixed(1) + ' %</span></div>';
         },
 
+        fmtMB: function(mb) {
+            if (mb === null || mb === undefined) {
+                return '-';
+            }
+            return mb >= 1024 ? (mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1) + ' GiB' : Math.round(mb) + ' MiB';
+        },
+
+        // "2 / 4 cores" over a usage bar, lo/hi = autoscale thresholds
+        sizeCell: function(size, max, pct, lo, hi) {
+            let p = pct === null || pct === undefined || isNaN(pct) ? null : Math.max(0, Math.min(100, pct));
+            let color = p === null ? '#777' : p > hi ? '#d9534f' : p < lo ? '#337ab7' : '#5cb85c';
+            let bar = p === null ? '' :
+                '<div style="height:8px;border-radius:3px;background:rgba(128,128,128,0.25);overflow:hidden;position:relative;margin-top:2px">' +
+                '<div style="width:' + p.toFixed(1) + '%;height:100%;background:' + color + '"></div>' +
+                '<div style="position:absolute;top:0;bottom:0;left:' + lo + '%;border-left:1px dashed rgba(128,128,128,0.8)"></div>' +
+                '<div style="position:absolute;top:0;bottom:0;left:' + hi + '%;border-left:1px dashed rgba(128,128,128,0.8)"></div></div>';
+            return '<div style="line-height:1.3em">' + size + ' <span style="opacity:0.6">/ ' + max + '</span>' +
+                (p === null ? '' : ' <span style="float:right">' + p.toFixed(0) + ' %</span>') + bar + '</div>';
+        },
+
         badge: function(text, color) {
             return '<span style="display:inline-block;padding:1px 7px;border-radius:9px;color:#fff;' +
                 'background:' + color + ';font-size:11px;font-weight:600;line-height:16px;vertical-align:middle">' + Ext.htmlEncode(text) + '</span>';
@@ -123,6 +143,11 @@
                 fields: ['node', 'online', 'maintenance', 'cpu', 'mem', 'disk', 'guests',
                     'lastMem', 'lastCpu', 'out', 'in'],
                 sorters: 'node',
+            });
+            me.scaleStore = Ext.create('Ext.data.Store', {
+                fields: ['vmid', 'name', 'node', 'tier', 'cores', 'minCores', 'maxCores', 'cpu',
+                    'mem', 'minMem', 'maxMem', 'memPct', 'cpuTh', 'memTh', 'change', 'live'],
+                sorters: 'vmid',
             });
             me.moveStore = Ext.create('Ext.data.Store', {
                 fields: ['vmid', 'name', 'type', 'from', 'to'],
@@ -228,6 +253,32 @@
                         { header: '', width: 40, align: 'center',
                             renderer: () => '<i class="fa fa-long-arrow-right"></i>' },
                         { header: gettext('To'), dataIndex: 'to', width: 140, renderer: Ext.htmlEncode },
+                    ],
+                },
+                {
+                    xtype: 'grid',
+                    itemId: 'autoscale',
+                    title: gettext('LXC autoscale'),
+                    store: me.scaleStore,
+                    minHeight: 100,
+                    // fixed text, see the moves grid
+                    emptyText: gettext('No containers are autoscaled. Enable lxc_autoscale in proxlb.yaml and tag containers with') +
+                        ' <code>plb_autoscale</code>.',
+                    viewConfig: { deferEmptyText: false },
+                    columns: [
+                        { header: 'ID', dataIndex: 'vmid', width: 70 },
+                        { header: gettext('Name'), dataIndex: 'name', flex: 1, minWidth: 120,
+                            renderer: (v, md, rec) => Ext.htmlEncode(v) +
+                                (rec.data.tier && rec.data.tier !== 'default' ? ' ' + PLB.badge(rec.data.tier, '#5bc0de') : '') },
+                        { header: gettext('Node'), dataIndex: 'node', width: 110, renderer: Ext.htmlEncode },
+                        { header: gettext('Cores') + ' / max &middot; CPU', dataIndex: 'cpu', width: 190,
+                            renderer: (v, md, rec) => PLB.sizeCell(rec.data.cores, rec.data.maxCores, v,
+                                (rec.data.cpuTh || [20, 80])[0], (rec.data.cpuTh || [20, 80])[1]) },
+                        { header: gettext('Memory') + ' / max &middot; ' + gettext('used'), dataIndex: 'memPct', width: 220,
+                            renderer: (v, md, rec) => PLB.sizeCell(PLB.fmtMB(rec.data.mem),
+                                rec.data.maxMem ? PLB.fmtMB(rec.data.maxMem) : gettext('host'), v,
+                                (rec.data.memTh || [20, 80])[0], (rec.data.memTh || [20, 80])[1]) },
+                        { header: gettext('Last change'), dataIndex: 'change', flex: 1, minWidth: 180 },
                     ],
                 },
                 {
@@ -390,6 +441,66 @@
                 }
             }
 
+            // ---- LXC autoscale -----------------------------------------------
+            let as = st.as || null;
+            let liveCt = {};
+            me.resources.forEach((r) => {
+                if (r.type === 'lxc') {
+                    liveCt[r.vmid] = r;
+                }
+            });
+            let lastChange = {};
+            (as && as.h || []).forEach((h) => {
+                // [ts, vmid, name, resource, old, new]
+                let unit = h[3] === 'memory' ? ' MiB' : '';
+                lastChange[h[1]] = '<i class="fa fa-check" style="color:#5cb85c"></i> ' + h[3] + ' ' +
+                    h[4] + ' &rarr; ' + h[5] + unit + ' <span style="opacity:0.6">' + PLB.ago(h[0]) + '</span>';
+            });
+            (as && as.p || []).forEach((a) => {
+                // [vmid, name, resource, old, new, applied, reason]
+                if (!a[5]) {
+                    let unit = a[2] === 'memory' ? ' MiB' : '';
+                    lastChange[a[0]] = PLB.badge(as.dry ? gettext('planned') : gettext('failed'), as.dry ? '#337ab7' : '#d9534f') +
+                        ' ' + a[2] + ' ' + a[3] + ' &rarr; ' + a[4] + unit +
+                        ' <span style="opacity:0.6">' + Ext.htmlEncode(a[6] || '') + '</span>';
+                }
+            });
+            me.scaleStore.loadData((as && as.c || []).map((c) => {
+                // [vmid, name, node, tier, cores, min_cores, max_cores, cpu%, memory_mb,
+                //  min_memory, max_memory, memory%, [cpu_lo, cpu_hi], [mem_lo, mem_hi]]
+                let live = liveCt[c[0]];
+                let running = live && live.status === 'running';
+                return {
+                    vmid: c[0], name: c[1], node: live ? live.node : c[2], tier: c[3],
+                    cores: running && live.maxcpu ? live.maxcpu : c[4], minCores: c[5], maxCores: c[6],
+                    cpu: running && live.maxcpu ? live.cpu * 100 : c[7],
+                    mem: running && live.maxmem ? Math.round(live.maxmem / 1048576) : c[8],
+                    minMem: c[9], maxMem: c[10],
+                    memPct: running && live.maxmem ? live.mem / live.maxmem * 100 : c[11],
+                    cpuTh: c[12], memTh: c[13],
+                    change: lastChange[c[0]] || '<span style="opacity:0.6">' + gettext('no change needed') + '</span>',
+                    live: !!running,
+                };
+            }));
+            let scaleGrid = me.down('#autoscale');
+            if (scaleGrid) {
+                let title = gettext('LXC autoscale');
+                if (!as || !as.on) {
+                    title += ' - ' + gettext('off');
+                } else {
+                    let applied = (as.p || []).filter((a) => a[5]).length;
+                    let planned = (as.p || []).filter((a) => !a[5]).length;
+                    title += ' - ' + (as.dry ? gettext('dry-run (only shows what it would change)') : gettext('active')) +
+                        ' - ' + as.n + ' ' + gettext('container(s)') +
+                        (applied ? ', ' + applied + ' ' + gettext('change(s) in the last run') : '') +
+                        (planned && as.dry ? ', ' + planned + ' ' + gettext('change(s) planned') : '') +
+                        ' - ' + gettext('live values, dashed lines = thresholds');
+                }
+                if (scaleGrid.title !== title) {
+                    scaleGrid.setTitle(title);
+                }
+            }
+
             // ---- summary -----------------------------------------------------
             let lines = [];
             if (error) {
@@ -467,6 +578,15 @@
                         : PLB.badge(gettext('off'), '#777') + ' ' +
                           gettext('scheduled runs only preview (dry-run)')) +
                     ' &middot; ' + gettext('next run') + ' ' + PLB.fmtTime(st.next_run));
+
+                if (as && as.on) {
+                    let last = (as.h || []).slice(-1)[0];
+                    lines.push('<b>' + gettext('LXC autoscale') + ':</b> ' +
+                        (as.dry ? PLB.badge(gettext('dry-run'), '#337ab7') : PLB.badge(gettext('on'), '#5cb85c')) + ' ' +
+                        as.n + ' ' + gettext('container(s)') +
+                        (last ? ' &middot; ' + gettext('last change') + ': ' + Ext.htmlEncode(last[2]) + ' ' + last[3] + ' ' +
+                            last[4] + ' &rarr; ' + last[5] + (last[3] === 'memory' ? ' MiB' : '') + ' (' + PLB.ago(last[0]) + ')' : ''));
+                }
 
                 if (balanciness === undefined) {
                     lines.push('<b>' + gettext('Balance') + ' (' + Ext.htmlEncode(method) + '):</b> ' +

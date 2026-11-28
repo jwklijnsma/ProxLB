@@ -138,3 +138,5 @@ class ProxLbData(BaseModel):
     meta: Meta
     nodes: dict[str, Node]
     pools: dict[str, Pool]
+    # report of the LXC autoscaling of this run (for the JSON output / GUI)
+    autoscale: dict[str, Any] = {}

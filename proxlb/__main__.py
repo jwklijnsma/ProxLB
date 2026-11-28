@@ -118,7 +118,7 @@ while True:
         Guests.apply_maintenance_override(guests, nodes, proxlb_config)
         # Optional vertical autoscaling of LXC containers (cores/memory), before
         # the groups are built so that balancing uses the new sizes
-        LxcAutoscale.run(proxmox_api, guests, nodes, proxlb_config, cli_args.dry_run)
+        autoscale_actions = LxcAutoscale.run(proxmox_api, guests, nodes, proxlb_config, cli_args.dry_run)
         groups = Groups.get_groups(guests, nodes)
 
         # Merge obtained objects from the Proxmox cluster for further usage
@@ -129,6 +129,7 @@ while True:
             pools=pools,
             ha_rules=ha_rules,
             groups=groups,
+            autoscale=LxcAutoscale.build_report(proxlb_config, guests, autoscale_actions, cli_args.dry_run),
         )
         Helper.log_node_metrics(proxlb_data)
 
