@@ -29,6 +29,7 @@
         4. [Combined Methods (Weighted)](#combined-methods-weighted)
     11. [HA-Mode (ProxLB)](#ha-mode)
     12. [Power Management (experimental)](#power-management-experimental)
+    13. [LXC Autoscale (vertical)](#lxc-autoscale-vertical)
 
 ## Authentication / User Accounts / Permissions
 ### Authentication
@@ -526,4 +527,62 @@ power_management:
   drain_timeout: 3600         # Cancel a drain when guests remain after this time (s)
   wake_wait: 600              # Seconds to wait after a wake before waking another node
   state_file: /var/lib/proxlb/power_management.json
+```
+
+### 13. LXC Autoscale (vertical)
+ProxLB can adjust the CPU cores and memory of LXC containers to their usage, similar to [proxmox-lxc-autoscale](https://github.com/fabriziosalmi/proxmox-lxc-autoscale). It runs once per ProxLB run, before balancing, so the balancing already uses the new sizes. It is disabled by default and runs in dry-run mode (log only) until `dry_run: False` is set.
+
+Differences to proxmox-lxc-autoscale: ProxLB only uses the Proxmox API (no SSH, no cgroup files, works from the ProxLB container or an external machine), takes the CPU usage as the average of the last hour (RRD) instead of a single sample, and only scales vertically (no cloning, CPU pinning or off-peak mode).
+
+**Which containers?** Only containers you opt in (VMs are never touched):
+* the ID or name is listed in `lxc_containers`, or in the `lxc_containers` of a tier,
+* or the container has the tag `plb_autoscale` (defaults) or `plb_autoscale_<tier>` (that tier).
+`ignore_lxc` always wins. ProxLB's own `plb_ignore` tag does not stop autoscaling (only migrations).
+
+**Rules per container and run:**
+| Situation | Action |
+|---|---|
+| CPU (1h average) > `cpu_upper_threshold` | add `core_min_increment`..`core_max_increment` cores (enough to reach the middle of both thresholds), up to `max_cores` and the host's cores minus `reserve_cpu_percent` |
+| CPU < `cpu_lower_threshold` | remove 1 core, down to `min_cores`, only if the projected usage stays below the upper threshold |
+| Memory > `memory_upper_threshold` | add at least `memory_min_increment` MB (enough to reach the middle of both thresholds), up to `max_memory` and the free host memory minus `reserve_memory_percent` |
+| Memory < `memory_lower_threshold` | shrink to the size that keeps the usage in the middle of both thresholds, never below `min_memory`, and only when at least `min_decrease_chunk` MB is freed |
+
+After a change, the container is left alone for `cooldown` seconds. `scale_down: False` only allows growing. Changes are applied live (`PUT /nodes/{node}/lxc/{vmid}/config`, no restart).
+
+**Permissions:** the ProxLB API user needs `VM.Config.CPU` and `VM.Config.Memory` (on `/` or `/vms/<id>`):
+`pveum role modify ProxLB --privs Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate,VM.Config.CPU,VM.Config.Memory`
+(`proxlb-lxc.sh` / `proxlb-external` do this with `--autoscale` and keep these rights on later runs).
+
+#### Example Configuration
+```yaml
+lxc_autoscale:
+  enable: True
+  dry_run: True                 # log only; set to False to apply
+  lxc_containers: [101, 'web1'] # IDs or names (or use the tag plb_autoscale)
+  ignore_lxc: [104]
+  defaults:                     # these are the built-in defaults
+    cpu_upper_threshold: 80
+    cpu_lower_threshold: 20
+    memory_upper_threshold: 80
+    memory_lower_threshold: 20
+    min_cores: 1
+    max_cores: 4
+    min_memory: 512             # MB
+    max_memory:                 # MB, empty = only limited by the host
+    core_min_increment: 1
+    core_max_increment: 2
+    memory_min_increment: 256   # MB
+    min_decrease_chunk: 128     # MB
+    scale_down: True
+  tiers:                        # override any default per group of containers
+    databases:
+      lxc_containers: [110, 111]   # or tag the containers with plb_autoscale_databases
+      min_cores: 2
+      max_cores: 8
+      min_memory: 4096
+      scale_down: False
+  reserve_cpu_percent: 10       # host cores never handed out to a single container
+  reserve_memory_percent: 10    # host memory kept free
+  cooldown: 600                 # seconds between changes of one container
+  state_file: /var/lib/proxlb/lxc_autoscale.json
 ```

@@ -1,0 +1,182 @@
+"""
+Unit tests for the vertical LXC autoscaling.
+"""
+
+__license__ = "GPL-3.0"
+
+
+from pathlib import Path
+from typing import Any
+
+from proxlb.models.lxc_autoscale import MB, AutoscaleState, LxcAutoscale
+from proxlb.utils.config_parser import Config
+from proxlb.utils.proxlb_data import ProxLbData
+from .utils import create_guest, create_node
+
+NOW = 1_000_000.0
+GB = 1024 * MB
+
+
+def _ct(name: str, vmid: int, cores: int, cpu_percent: float, memory_mb: int, used_mb: float, tags: list[str] | None = None) -> ProxLbData.Guest:
+    guest = create_guest(name, "node1", "node1")
+    guest.id = vmid
+    guest.type = Config.GuestType.Ct
+    guest.tags = tags or []
+    guest.cpu.total = cores
+    guest.cpu.used = cpu_percent / 100
+    guest.memory.total = memory_mb * MB
+    guest.memory.used = used_mb * MB
+    return guest
+
+
+def _nodes(cores: int = 16, memory_gb: int = 64, used_gb: float = 16) -> dict[str, ProxLbData.Node]:
+    node = create_node("node1")
+    node.cpu.total = cores
+    node.memory.total = memory_gb * GB
+    node.memory.used = int(used_gb * GB)
+    return {"node1": node}
+
+
+def _config(**kwargs: Any) -> Config.LxcAutoscale:
+    values: dict[str, Any] = {"enable": True, "dry_run": False, "lxc_containers": [101]}
+    values.update(kwargs)
+    return Config.LxcAutoscale.model_validate(values)
+
+
+def _plan(config: Config.LxcAutoscale, *guests: ProxLbData.Guest, nodes: dict[str, ProxLbData.Node] | None = None,
+          state: AutoscaleState | None = None) -> list[tuple[str, str, int, int]]:
+    actions = LxcAutoscale.plan(config, {g.name: g for g in guests}, nodes or _nodes(), state or AutoscaleState(), NOW)
+    return [(a.guest, a.resource, a.old, a.new) for a in actions]
+
+
+def test_not_in_scope_is_untouched() -> None:
+    guest = _ct("ct1", 999, cores=1, cpu_percent=99, memory_mb=512, used_mb=500)
+    assert _plan(_config(), guest) == []
+
+
+def test_vms_are_never_scaled() -> None:
+    guest = _ct("vm1", 101, cores=1, cpu_percent=99, memory_mb=512, used_mb=500)
+    guest.type = Config.GuestType.Vm
+    assert _plan(_config(), guest) == []
+
+
+def test_cpu_scale_up_within_increments() -> None:
+    guest = _ct("ct1", 101, cores=1, cpu_percent=95, memory_mb=1024, used_mb=500)
+    assert _plan(_config(), guest) == [("ct1", "cores", 1, 2)]
+    guest = _ct("ct1", 101, cores=2, cpu_percent=100, memory_mb=1024, used_mb=500)
+    # needed: ceil(2*100/50)-2 = 2 (core_max_increment 2)
+    assert _plan(_config(), guest) == [("ct1", "cores", 2, 4)]
+
+
+def test_cpu_capped_by_max_cores_and_host_reservation() -> None:
+    guest = _ct("ct1", 101, cores=4, cpu_percent=100, memory_mb=1024, used_mb=500)
+    assert _plan(_config(), guest) == []  # max_cores 4
+    guest = _ct("ct1", 101, cores=3, cpu_percent=100, memory_mb=1024, used_mb=500)
+    # host 4 cores, 10% reserve -> 3 usable cores
+    assert _plan(_config(), guest, nodes=_nodes(cores=4)) == []
+
+
+def test_cpu_scale_down_only_when_safe() -> None:
+    guest = _ct("ct1", 101, cores=4, cpu_percent=10, memory_mb=1024, used_mb=500)
+    assert _plan(_config(), guest) == [("ct1", "cores", 4, 3)]
+    guest = _ct("ct1", 101, cores=1, cpu_percent=5, memory_mb=1024, used_mb=500)
+    assert _plan(_config(), guest) == []  # min_cores
+    config = _config(defaults={"scale_down": False})
+    guest = _ct("ct1", 101, cores=4, cpu_percent=10, memory_mb=1024, used_mb=500)
+    assert _plan(config, guest) == []
+
+
+def test_memory_scale_up_to_target() -> None:
+    guest = _ct("ct1", 101, cores=2, cpu_percent=50, memory_mb=1024, used_mb=950)
+    # wanted: ceil(950*100/50) - 1024 = 876 MB
+    assert _plan(_config(), guest) == [("ct1", "memory", 1024, 1900)]
+
+
+def test_memory_respects_max_memory_and_host_reservation() -> None:
+    guest = _ct("ct1", 101, cores=2, cpu_percent=50, memory_mb=1024, used_mb=950)
+    assert _plan(_config(defaults={"max_memory": 1536}), guest) == [("ct1", "memory", 1024, 1536)]
+    # host 4 GB, 10% reserved, 3.5 GB used -> only ~102 MB free: below the 256 MB minimum increment
+    assert _plan(_config(), guest, nodes=_nodes(memory_gb=4, used_gb=3.5)) == []
+
+
+def test_memory_scale_down_keeps_headroom_and_minimum() -> None:
+    guest = _ct("ct1", 101, cores=2, cpu_percent=50, memory_mb=4096, used_mb=300)
+    # floor: max(512, ceil(300*100/50)=600) = 600
+    assert _plan(_config(), guest) == [("ct1", "memory", 4096, 600)]
+    guest = _ct("ct1", 101, cores=2, cpu_percent=50, memory_mb=600, used_mb=50)
+    assert _plan(_config(), guest) == []  # 600 -> 512 is below min_decrease_chunk 128
+
+
+def test_tier_by_list_and_by_tag_and_ignore() -> None:
+    config = _config(
+        lxc_containers=[],
+        tiers={"db": {"lxc_containers": ["db1"], "max_cores": 8, "core_max_increment": 4}},
+        ignore_lxc=[103],
+    )
+    db = _ct("db1", 102, cores=4, cpu_percent=100, memory_mb=4096, used_mb=2000)
+    tagged = _ct("web1", 104, cores=4, cpu_percent=100, memory_mb=4096, used_mb=2000, tags=["plb_autoscale_db"])
+    plain_tag = _ct("app1", 105, cores=4, cpu_percent=100, memory_mb=4096, used_mb=2000, tags=["plb_autoscale"])
+    ignored = _ct("ign1", 103, cores=1, cpu_percent=100, memory_mb=512, used_mb=500, tags=["plb_autoscale"])
+    assert _plan(config, db, tagged, plain_tag, ignored) == [
+        ("db1", "cores", 4, 8),
+        ("web1", "cores", 4, 8),
+    ]  # app1 uses the defaults (max_cores 4), ign1 is ignored
+
+
+def test_cooldown() -> None:
+    guest = _ct("ct1", 101, cores=1, cpu_percent=95, memory_mb=1024, used_mb=500)
+    state = AutoscaleState(last_change={"101": NOW - 60})
+    assert _plan(_config(), guest, state=state) == []
+
+
+class FakeApi:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int, dict[str, Any]]] = []
+
+    def nodes(self, node: str) -> Any:
+        outer = self
+
+        class _Lxc:
+            def __init__(self, vmid: int) -> None:
+                self.vmid = vmid
+
+            @property
+            def config(self) -> Any:
+                vmid = self.vmid
+
+                class _Config:
+                    @staticmethod
+                    def put(**kwargs: Any) -> None:
+                        outer.calls.append((node, vmid, kwargs))
+                return _Config()
+
+        class _Node:
+            @staticmethod
+            def lxc(vmid: int) -> _Lxc:
+                return _Lxc(vmid)
+
+        return _Node()
+
+
+def _proxlb_config(tmp_path: Path, **kwargs: Any) -> Config:
+    autoscale = _config(state_file=str(tmp_path / "as.json"), **kwargs)
+    return Config(proxmox_api=Config.ProxmoxAPI(hosts=[], user=""), lxc_autoscale=autoscale)
+
+
+def test_run_applies_and_updates_guest(tmp_path: Path) -> None:
+    guest = _ct("ct1", 101, cores=1, cpu_percent=95, memory_mb=1024, used_mb=950)
+    api = FakeApi()
+    actions = LxcAutoscale.run(api, {"ct1": guest}, _nodes(), _proxlb_config(tmp_path))  # type: ignore[arg-type]
+    assert len(actions) == 2
+    assert api.calls == [("node1", 101, {"cores": 2}), ("node1", 101, {"memory": 1900})]
+    assert guest.cpu.total == 2 and guest.memory.total == 1900 * MB
+    assert "101" in LxcAutoscale.load_state(str(tmp_path / "as.json")).last_change
+
+
+def test_run_dry_run_and_disabled(tmp_path: Path) -> None:
+    guest = _ct("ct1", 101, cores=1, cpu_percent=95, memory_mb=1024, used_mb=950)
+    api = FakeApi()
+    actions = LxcAutoscale.run(api, {"ct1": guest}, _nodes(), _proxlb_config(tmp_path, dry_run=True))  # type: ignore[arg-type]
+    assert len(actions) == 2 and api.calls == [] and guest.cpu.total == 1
+    assert not (tmp_path / "as.json").exists()
+    assert LxcAutoscale.run(api, {"ct1": guest}, _nodes(), _proxlb_config(tmp_path, enable=False)) == []  # type: ignore[arg-type]
