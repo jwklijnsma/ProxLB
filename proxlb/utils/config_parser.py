@@ -217,6 +217,48 @@ class Config(BaseModel):
         timeout_seconds: float = 30.0
         use_reservations: bool = True
 
+    class LxcAutoscale(BaseModel):
+        """
+        Vertical autoscaling of LXC containers (CPU cores and memory), inspired by
+        proxmox-lxc-autoscale. Opt-in per container (list, tier or tag).
+        """
+        class Limits(BaseModel):
+            """Thresholds and limits; all optional in a tier, which falls back to `defaults`."""
+            cpu_upper_threshold: Optional[float] = Field(default=None, ge=0, le=100)
+            cpu_lower_threshold: Optional[float] = Field(default=None, ge=0, le=100)
+            memory_upper_threshold: Optional[float] = Field(default=None, ge=0, le=100)
+            memory_lower_threshold: Optional[float] = Field(default=None, ge=0, le=100)
+            min_cores: Optional[int] = Field(default=None, ge=1)
+            max_cores: Optional[int] = Field(default=None, ge=1)
+            min_memory: Optional[int] = Field(default=None, ge=16)      # MB
+            max_memory: Optional[int] = Field(default=None, ge=16)      # MB, None = no limit besides the host
+            core_min_increment: Optional[int] = Field(default=None, ge=1)
+            core_max_increment: Optional[int] = Field(default=None, ge=1)
+            memory_min_increment: Optional[int] = Field(default=None, ge=1)  # MB
+            min_decrease_chunk: Optional[int] = Field(default=None, ge=1)    # MB
+            scale_down: Optional[bool] = None
+
+        class Tier(Limits):
+            lxc_containers: list[int | str] = []
+
+        enable: bool = False
+        dry_run: bool = True
+        tag: str = "plb_autoscale"
+        lxc_containers: list[int | str] = []
+        ignore_lxc: list[int | str] = []
+        defaults: Limits = Field(default_factory=lambda: Config.LxcAutoscale.Limits(
+            cpu_upper_threshold=80, cpu_lower_threshold=20,
+            memory_upper_threshold=80, memory_lower_threshold=20,
+            min_cores=1, max_cores=4, min_memory=512, max_memory=None,
+            core_min_increment=1, core_max_increment=2,
+            memory_min_increment=256, min_decrease_chunk=128, scale_down=True,
+        ))
+        tiers: dict[str, Tier] = {}
+        reserve_cpu_percent: float = Field(default=10, ge=0, le=90)
+        reserve_memory_percent: float = Field(default=10, ge=0, le=90)
+        cooldown: int = Field(default=600, ge=0)
+        state_file: str = "/var/lib/proxlb/lxc_autoscale.json"
+
     class PowerManagement(BaseModel):
         """
         Experimental power management (DPM): put eligible nodes into standby
@@ -241,6 +283,7 @@ class Config(BaseModel):
     service: Service = Field(default_factory=Service)
     solver: Solver = Field(default_factory=Solver)
     power_management: PowerManagement = Field(default_factory=PowerManagement)
+    lxc_autoscale: LxcAutoscale = Field(default_factory=LxcAutoscale)
 
 
 class ConfigParser:

@@ -153,6 +153,11 @@ if [ -z "$PY" ]; then
     fi
     PY=/opt/proxlb/venv/bin/python
     info "ProxLB installed"
+elif [ "$PY" = /opt/proxlb/venv/bin/python ] && [ -f "$REPO_ROOT/setup.py" ] && [ -d "$REPO_ROOT/proxlb" ]; then
+    # our own venv + a ProxLB source next to this script: bring ProxLB up to date
+    info "updating ProxLB in /opt/proxlb/venv from $REPO_ROOT"
+    /opt/proxlb/venv/bin/pip install --quiet --disable-pip-version-check --upgrade "$REPO_ROOT" </dev/null \
+        || warn "updating ProxLB failed - keeping the installed version"
 fi
 has_proxlb "$PY" || die "$PY cannot import proxlb, proxmoxer and yaml"
 info "using $PY ($("$PY" -m proxlb --version 2>/dev/null | head -1))"

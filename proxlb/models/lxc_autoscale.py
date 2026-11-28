@@ -1,0 +1,280 @@
+"""
+Vertical autoscaling of LXC containers (CPU cores and memory) for ProxLB,
+inspired by proxmox-lxc-autoscale (https://github.com/fabriziosalmi/proxmox-lxc-autoscale).
+
+Unlike that daemon, ProxLB uses the Proxmox API only (no SSH, no cgroup files)
+and the usage values it already collects: the average CPU usage of the last
+hour (RRD) and the current memory usage. Changes are applied live with
+`PUT /nodes/{node}/lxc/{vmid}/config` (cores, memory), which LXC supports
+without a restart.
+"""
+
+__license__ = "GPL-3.0"
+
+
+import json
+import math
+import os
+import time
+from typing import Literal, Optional
+from pydantic import BaseModel
+from proxlb.utils.config_parser import Config
+from proxlb.utils.logger import SystemdLogger
+from proxlb.utils.proxlb_data import ProxLbData
+from proxlb.utils.proxmox_api import ProxmoxApi
+
+logger = SystemdLogger()
+
+MB = 1024 * 1024
+
+BUILTIN_LIMITS = Config.LxcAutoscale.Limits(
+    cpu_upper_threshold=80, cpu_lower_threshold=20,
+    memory_upper_threshold=80, memory_lower_threshold=20,
+    min_cores=1, max_cores=4, min_memory=512, max_memory=None,
+    core_min_increment=1, core_max_increment=2,
+    memory_min_increment=256, min_decrease_chunk=128, scale_down=True,
+)
+
+
+class Limits(BaseModel):
+    """Fully resolved limits of one container."""
+    tier: str
+    cpu_upper_threshold: float
+    cpu_lower_threshold: float
+    memory_upper_threshold: float
+    memory_lower_threshold: float
+    min_cores: int
+    max_cores: int
+    min_memory: int
+    max_memory: Optional[int]
+    core_min_increment: int
+    core_max_increment: int
+    memory_min_increment: int
+    min_decrease_chunk: int
+    scale_down: bool
+
+
+class ScaleAction(BaseModel):
+    guest: str
+    vmid: int
+    node: str
+    resource: Literal["cores", "memory"]
+    old: int
+    new: int
+    usage_percent: float
+    tier: str
+    reason: str
+
+
+class AutoscaleState(BaseModel):
+    last_change: dict[str, float] = {}
+
+
+class LxcAutoscale:
+    """
+    Vertical autoscaling of LXC containers.
+
+    Scope (opt-in): a container is scaled when its ID or name is listed in
+    `lxc_autoscale.lxc_containers` or in a tier, or when it has the tag
+    `plb_autoscale` (all defaults) or `plb_autoscale_<tier>`. `ignore_lxc` wins.
+
+    Per container and run:
+      * CPU above `cpu_upper_threshold`: add cores (between `core_min_increment`
+        and `core_max_increment`, enough to bring the usage back to the middle
+        of both thresholds), up to `max_cores` and the host's cores minus
+        `reserve_cpu_percent`.
+      * CPU below `cpu_lower_threshold`: remove one core, down to `min_cores`, if
+        the projected usage stays below the upper threshold.
+      * Memory above `memory_upper_threshold`: add at least `memory_min_increment`
+        MB, up to `max_memory` and the free host memory minus `reserve_memory_percent`.
+      * Memory below `memory_lower_threshold`: remove at least `min_decrease_chunk`
+        MB, never below `min_memory` or below what keeps the usage in the middle
+        of both thresholds.
+      * After a change the container is left alone for `cooldown` seconds.
+    """
+
+    @staticmethod
+    def _key(value: int | str) -> str:
+        return str(value).strip()
+
+    @staticmethod
+    def resolve_limits(config: Config.LxcAutoscale, guest: ProxLbData.Guest) -> Optional[Limits]:
+        """Return the limits of a container, or None when it is not in scope."""
+        keys = {str(guest.id), guest.name}
+        if keys & {LxcAutoscale._key(item) for item in config.ignore_lxc}:
+            return None
+
+        tier_name: Optional[str] = None
+        for name, tier in config.tiers.items():
+            if keys & {LxcAutoscale._key(item) for item in tier.lxc_containers}:
+                tier_name = name
+                break
+        if tier_name is None:
+            for tag in guest.tags:
+                if tag.startswith(f"{config.tag}_") and tag[len(config.tag) + 1:] in config.tiers:
+                    tier_name = tag[len(config.tag) + 1:]
+                    break
+        in_scope = (
+            tier_name is not None
+            or config.tag in guest.tags
+            or bool(keys & {LxcAutoscale._key(item) for item in config.lxc_containers})
+        )
+        if not in_scope:
+            return None
+
+        merged = BUILTIN_LIMITS.model_dump()
+        merged.update({k: v for k, v in config.defaults.model_dump().items() if v is not None})
+        if tier_name is not None:
+            tier_values = config.tiers[tier_name].model_dump(exclude={"lxc_containers"})
+            merged.update({k: v for k, v in tier_values.items() if v is not None})
+        return Limits(tier=tier_name or "default", **merged)
+
+    @staticmethod
+    def plan(
+        config: Config.LxcAutoscale,
+        guests: dict[str, ProxLbData.Guest],
+        nodes: dict[str, ProxLbData.Node],
+        state: AutoscaleState,
+        now: float,
+    ) -> list[ScaleAction]:
+        """Decide all scaling actions of this run. No side effects."""
+        actions: list[ScaleAction] = []
+        node_memory_added: dict[str, int] = {}
+
+        for guest in sorted(guests.values(), key=lambda g: g.id):
+            if guest.type != Config.GuestType.Ct:
+                continue
+            limits = LxcAutoscale.resolve_limits(config, guest)
+            if limits is None:
+                continue
+            node = nodes.get(guest.node_current)
+            if node is None:
+                continue
+            last = state.last_change.get(str(guest.id), 0.0)
+            if now - last < config.cooldown:
+                logger.debug(f"LXC autoscale: {guest.name} ({guest.id}) is in cooldown.")
+                continue
+
+            # ---- CPU ----
+            cores = int(guest.cpu.total)
+            cpu_percent = guest.cpu.used * 100  # RRD 'cpu' is relative to the container's cores
+            target_cpu = (limits.cpu_upper_threshold + limits.cpu_lower_threshold) / 2
+            host_cores = max(1, node.cpu.total - math.ceil(node.cpu.total * config.reserve_cpu_percent / 100))
+            max_cores = min(limits.max_cores, host_cores)
+
+            if cpu_percent > limits.cpu_upper_threshold and cores < max_cores:
+                needed = math.ceil(cores * cpu_percent / max(target_cpu, 1)) - cores
+                step = min(max(needed, limits.core_min_increment), limits.core_max_increment)
+                new_cores = min(cores + step, max_cores)
+                actions.append(ScaleAction(
+                    guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores, new=new_cores,
+                    usage_percent=round(cpu_percent, 1), tier=limits.tier,
+                    reason=f"cpu {cpu_percent:.1f}% > {limits.cpu_upper_threshold:g}%"))
+            elif (limits.scale_down and cpu_percent < limits.cpu_lower_threshold and cores > limits.min_cores
+                  and cores * cpu_percent / (cores - 1) < limits.cpu_upper_threshold):
+                actions.append(ScaleAction(
+                    guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores, new=cores - 1,
+                    usage_percent=round(cpu_percent, 1), tier=limits.tier,
+                    reason=f"cpu {cpu_percent:.1f}% < {limits.cpu_lower_threshold:g}%"))
+
+            # ---- Memory ----
+            memory_mb = int(guest.memory.total // MB)
+            used_mb = guest.memory.used / MB
+            if memory_mb <= 0:
+                continue
+            memory_percent = used_mb / memory_mb * 100
+            target_memory = (limits.memory_upper_threshold + limits.memory_lower_threshold) / 2
+
+            if memory_percent > limits.memory_upper_threshold:
+                wanted = math.ceil(used_mb * 100 / max(target_memory, 1)) - memory_mb
+                increment = max(wanted, limits.memory_min_increment)
+                ceiling = limits.max_memory if limits.max_memory is not None else memory_mb + increment
+                # free host memory, keeping the reservation and earlier increments of this run
+                host_free_mb = int((node.memory.total * (1 - config.reserve_memory_percent / 100) - node.memory.used) // MB)
+                host_free_mb -= node_memory_added.get(guest.node_current, 0)
+                increment = min(increment, ceiling - memory_mb, host_free_mb)
+                if increment >= limits.memory_min_increment or (increment > 0 and memory_mb + increment == ceiling):
+                    node_memory_added[guest.node_current] = node_memory_added.get(guest.node_current, 0) + increment
+                    actions.append(ScaleAction(
+                        guest=guest.name, vmid=guest.id, node=guest.node_current, resource="memory", old=memory_mb,
+                        new=memory_mb + increment, usage_percent=round(memory_percent, 1), tier=limits.tier,
+                        reason=f"memory {memory_percent:.1f}% > {limits.memory_upper_threshold:g}%"))
+                else:
+                    logger.info(f"LXC autoscale: {guest.name} ({guest.id}) needs memory, but max_memory or the host "
+                                f"reservation is reached (memory {memory_percent:.1f}%).")
+            elif limits.scale_down and memory_percent < limits.memory_lower_threshold and memory_mb > limits.min_memory:
+                floor = max(limits.min_memory, math.ceil(used_mb * 100 / max(target_memory, 1)))
+                decrease = memory_mb - floor
+                if decrease >= limits.min_decrease_chunk:
+                    actions.append(ScaleAction(
+                        guest=guest.name, vmid=guest.id, node=guest.node_current, resource="memory", old=memory_mb,
+                        new=floor, usage_percent=round(memory_percent, 1), tier=limits.tier,
+                        reason=f"memory {memory_percent:.1f}% < {limits.memory_lower_threshold:g}%"))
+
+        return actions
+
+    @staticmethod
+    def load_state(path: str) -> AutoscaleState:
+        try:
+            with open(path, "r", encoding="utf-8") as state_file:
+                return AutoscaleState.model_validate(json.load(state_file))
+        except FileNotFoundError:
+            return AutoscaleState()
+        except (OSError, ValueError) as error:
+            logger.warning(f"LXC autoscale: could not read state file {path}: {error}.")
+            return AutoscaleState()
+
+    @staticmethod
+    def save_state(path: str, state: AutoscaleState) -> None:
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            tmp_path = f"{path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as state_file:
+                json.dump(state.model_dump(), state_file)
+            os.replace(tmp_path, path)
+        except OSError as error:
+            logger.warning(f"LXC autoscale: could not write state file {path}: {error}.")
+
+    @staticmethod
+    def run(proxmox_api: ProxmoxApi, guests: dict[str, ProxLbData.Guest], nodes: dict[str, ProxLbData.Node],
+            proxlb_config: Config, dry_run: bool = False) -> list[ScaleAction]:
+        """
+        Plan and apply the scaling of this run. Applied changes are written back
+        into the guest objects, so the following balancing uses the new sizes.
+        """
+        config = proxlb_config.lxc_autoscale
+        if not config.enable:
+            return []
+
+        dry_run = dry_run or config.dry_run
+        prefix = "LXC autoscale (dry-run)" if dry_run else "LXC autoscale"
+        state = LxcAutoscale.load_state(config.state_file)
+        now = time.time()
+        actions = LxcAutoscale.plan(config, guests, nodes, state, now)
+        if not actions:
+            logger.debug("LXC autoscale: no container needs scaling.")
+
+        for action in actions:
+            logger.info(f"{prefix}: {action.guest} ({action.vmid}) on {action.node} [{action.tier}]: "
+                        f"{action.resource} {action.old} -> {action.new} ({action.reason}).")
+            if dry_run:
+                continue
+            try:
+                proxmox_api.nodes(action.node).lxc(action.vmid).config.put(**{action.resource: action.new})
+            except Exception as error:  # pylint: disable=broad-except
+                logger.error(f"{prefix}: changing {action.resource} of {action.guest} ({action.vmid}) failed: {error}")
+                continue
+            state.last_change[str(action.vmid)] = now
+            guest = guests.get(action.guest)
+            if guest is not None:
+                if action.resource == "cores":
+                    guest.cpu.used = guest.cpu.used * action.old / action.new
+                    guest.cpu.total = action.new
+                else:
+                    guest.memory.total = action.new * MB
+
+        if not dry_run and actions:
+            LxcAutoscale.save_state(config.state_file, state)
+        return actions

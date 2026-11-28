@@ -54,6 +54,7 @@ SOURCE="auto"          # auto | local | git
 UPGRADE=""
 HA="auto"             # auto | yes | no
 ENABLE_HA=""
+AUTOSCALE=0
 REPL_SCHEDULE="*/5"
 PVE_USER="proxlb@pve"
 
@@ -92,6 +93,7 @@ Source / GUI
   --no-gui               do not install the web-interface plugin
   --gui-this-node-only   install the plugin only on this node
   --upgrade CTID         upgrade ProxLB, agent and GUI of an existing container
+  --autoscale            also allow ProxLB to change cores/memory of containers (lxc_autoscale)
 
 High availability
   --ha / --no-ha         make the CT HA (default: auto = when the cluster and storage allow it)
@@ -125,6 +127,7 @@ while [ $# -gt 0 ]; do
         --no-gui) GUI=0 ;;
         --gui-this-node-only) GUI_ALL_NODES=0 ;;
         --upgrade) UPGRADE="$2"; shift ;;
+        --autoscale) AUTOSCALE=1 ;;
         --ha) HA=yes ;;
         --no-ha) HA=no ;;
         --enable-ha) ENABLE_HA="$2"; HA=yes; shift ;;
@@ -337,6 +340,12 @@ info "ProxLB container: CT $CTID, storage $STORAGE, bridge $BRIDGE, ip $IP, sour
 # -------------------------------------------------------------- API access ---
 info "creating Proxmox user $PVE_USER, roles and API token"
 ROLE_PRIVS="Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate"
+# lxc_autoscale changes cores/memory of containers: with --autoscale, or when the
+# role already has these rights (keep them on re-runs), add VM.Config.CPU/Memory.
+if [ "$AUTOSCALE" = 1 ] || pveum role list --output-format json \
+        | json_get 'exit(!(grep { $_->{roleid} eq "ProxLB" && ($_->{privs} // "") =~ /VM\.Config\.CPU/ } @$d))'; then
+    ROLE_PRIVS="$ROLE_PRIVS,VM.Config.CPU,VM.Config.Memory"
+fi
 if pveum role list --output-format json | json_get 'exit(!(grep { $_->{roleid} eq "ProxLB" } @$d))'; then
     pveum role modify ProxLB --privs "$ROLE_PRIVS"
 else
