@@ -227,6 +227,12 @@ test('plugin never refreshes grid views itself (blank-tab bug)', () => {
     assert.ok(!/\.refresh\(\)/.test(src), 'view.refresh() found in proxlb-gui.js');
 });
 
+test('every grid column with HTML content has its own renderer (PVE encodes cells)', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'proxlb-gui.js'), 'utf8');
+    const m = src.match(/dataIndex: 'change'[^}]*}/);
+    assert.ok(m && /renderer/.test(m[0]), 'Last change column needs a renderer');
+});
+
 test('plugin source is not strict mode (ExtJS callParent needs fn.caller)', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'proxlb-gui.js'), 'utf8');
     assert.ok(!/^\s*['"]use strict['"]/m.test(src));

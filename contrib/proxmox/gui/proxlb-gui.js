@@ -24,7 +24,7 @@
     }
 
     const PLB = {
-        VERSION: '1.4.0',
+        VERSION: '1.4.1',
         TAG_CT: 'proxlb',
         TAG_ACTIVE: 'proxlb-active',
         TAG_CMD_DRYRUN: 'proxlb-cmd-dryrun',
@@ -278,7 +278,9 @@
                             renderer: (v, md, rec) => PLB.sizeCell(PLB.fmtMB(rec.data.mem),
                                 rec.data.maxMem ? PLB.fmtMB(rec.data.maxMem) : gettext('host'), v,
                                 (rec.data.memTh || [20, 80])[0], (rec.data.memTh || [20, 80])[1]) },
-                        { header: gettext('Last change'), dataIndex: 'change', flex: 1, minWidth: 180 },
+                        // PVE html-encodes cells without a renderer; 'change' is built (and encoded) above
+                        { header: gettext('Last change'), dataIndex: 'change', flex: 1, minWidth: 180,
+                            renderer: (v) => v },
                     ],
                 },
                 {
