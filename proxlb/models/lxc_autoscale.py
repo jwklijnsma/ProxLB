@@ -1,11 +1,12 @@
 """
-Vertical autoscaling of LXC containers (CPU cores and memory) for ProxLB,
+Vertical autoscaling of LXC containers (CPU cores, memory and root disk) for ProxLB,
 inspired by proxmox-lxc-autoscale (https://github.com/fabriziosalmi/proxmox-lxc-autoscale).
 
 Unlike that daemon, ProxLB uses the Proxmox API only (no SSH, no cgroup files)
 and the usage values it already collects: the average CPU usage of the last
 hour (RRD) and the current memory usage. Changes are applied live with
-`PUT /nodes/{node}/lxc/{vmid}/config` (cores, memory), which LXC supports
+`PUT /nodes/{node}/lxc/{vmid}/config` (cores, memory) and
+`PUT /nodes/{node}/lxc/{vmid}/resize` (rootfs, grow only), which LXC supports
 without a restart.
 """
 
@@ -26,6 +27,7 @@ from proxlb.utils.proxmox_api import ProxmoxApi
 logger = SystemdLogger()
 
 MB = 1024 * 1024
+GB = 1024 * MB
 
 BUILTIN_LIMITS = Config.LxcAutoscale.Limits(
     cpu_upper_threshold=80, cpu_lower_threshold=20,
@@ -33,6 +35,8 @@ BUILTIN_LIMITS = Config.LxcAutoscale.Limits(
     min_cores=1, max_cores=4, min_memory=512, max_memory=None,
     core_min_increment=1, core_max_increment=2,
     memory_min_increment=256, min_decrease_chunk=128, scale_down=True,
+    scale_disk=False, disk_upper_threshold=85, disk_target_threshold=70,
+    disk_min_increment=2, max_disk=32,
 )
 
 
@@ -52,13 +56,18 @@ class Limits(BaseModel):
     memory_min_increment: int
     min_decrease_chunk: int
     scale_down: bool
+    scale_disk: bool
+    disk_upper_threshold: float
+    disk_target_threshold: float
+    disk_min_increment: int
+    max_disk: int
 
 
 class ScaleAction(BaseModel):
     guest: str
     vmid: int
     node: str
-    resource: Literal["cores", "memory"]
+    resource: Literal["cores", "memory", "disk"]   # disk in GB, memory in MB
     old: int
     new: int
     usage_percent: float
@@ -94,6 +103,11 @@ class LxcAutoscale:
       * Memory below `memory_lower_threshold`: remove at least `min_decrease_chunk`
         MB, never below `min_memory` or below what keeps the usage in the middle
         of both thresholds.
+      * Disk (with `scale_disk`): root disk usage above `disk_upper_threshold`:
+        grow the rootfs live to the size that brings the usage to
+        `disk_target_threshold`, at least `disk_min_increment` GB, never above
+        `max_disk` GB. Disks are never shrunk. When applying, the rootfs storage
+        must keep `reserve_disk_percent` free.
       * After a change the container is left alone for `cooldown` seconds.
     """
 
@@ -195,6 +209,23 @@ class LxcAutoscale:
                         guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores,
                         new=new_cores, usage_percent=round(cpu_percent, 1), tier=limits.tier, reason=reason))
 
+            # ---- Disk (rootfs, grow only) ----
+            if limits.scale_disk and guest.disk.total > 0:
+                size_gb = math.ceil(guest.disk.total / GB)
+                used_gb = guest.disk.used / GB
+                disk_percent = guest.disk.used / guest.disk.total * 100
+                if disk_percent > limits.disk_upper_threshold:
+                    if size_gb < limits.max_disk:
+                        wanted = math.ceil(used_gb * 100 / max(limits.disk_target_threshold, 1)) - size_gb
+                        new_gb = min(size_gb + max(wanted, limits.disk_min_increment), limits.max_disk)
+                        actions.append(ScaleAction(
+                            guest=guest.name, vmid=guest.id, node=guest.node_current, resource="disk", old=size_gb,
+                            new=new_gb, usage_percent=round(disk_percent, 1), tier=limits.tier,
+                            reason=f"disk {disk_percent:.1f}% > {limits.disk_upper_threshold:g}%"))
+                    else:
+                        logger.warning(f"LXC autoscale: {guest.name} ({guest.id}) disk is {disk_percent:.1f}% full, "
+                                       f"but max_disk {limits.max_disk} GB is reached.")
+
             # ---- Memory ----
             memory_mb = int(guest.memory.total // MB)
             used_mb = guest.memory.used / MB
@@ -270,6 +301,10 @@ class LxcAutoscale:
                 "max_cores": limits.max_cores,
                 "min_memory": limits.min_memory,
                 "max_memory": limits.max_memory,
+                "disk_gb": math.ceil(guest.disk.total / GB) if guest.disk.total else 0,
+                "disk_percent": round(guest.disk.used / guest.disk.total * 100, 1) if guest.disk.total else 0.0,
+                "scale_disk": limits.scale_disk,
+                "max_disk": limits.max_disk,
                 "cpu_thresholds": [limits.cpu_lower_threshold, limits.cpu_upper_threshold],
                 "memory_thresholds": [limits.memory_lower_threshold, limits.memory_upper_threshold],
             })
@@ -301,6 +336,23 @@ class LxcAutoscale:
             logger.warning(f"LXC autoscale: could not write state file {path}: {error}.")
 
     @staticmethod
+    def _disk_space_ok(proxmox_api: ProxmoxApi, action: ScaleAction, reserve_percent: float, prefix: str) -> bool:
+        """True when the storage of the container's rootfs keeps `reserve_percent` free after growing it."""
+        rootfs = proxmox_api.nodes(action.node).lxc(action.vmid).config.get().get("rootfs", "")
+        storage = str(rootfs).split(":", 1)[0]
+        if not storage or storage.startswith("/"):
+            logger.warning(f"{prefix}: {action.guest} ({action.vmid}): rootfs '{rootfs}' is no storage volume, not resized.")
+            return False
+        status = proxmox_api.nodes(action.node).storage(storage).status.get()
+        total, avail = int(status.get("total", 0)), int(status.get("avail", 0))
+        needed = (action.new - action.old) * GB
+        if total <= 0 or avail - needed < total * reserve_percent / 100:
+            logger.warning(f"{prefix}: {action.guest} ({action.vmid}): storage {storage} has {avail / GB:.1f} GB free, "
+                           f"growing by {needed / GB:.0f} GB would leave less than {reserve_percent:g}% free. Not resized.")
+            return False
+        return True
+
+    @staticmethod
     def run(proxmox_api: ProxmoxApi, guests: dict[str, ProxLbData.Guest], nodes: dict[str, ProxLbData.Node],
             proxlb_config: Config, dry_run: bool = False) -> list[ScaleAction]:
         """
@@ -325,7 +377,12 @@ class LxcAutoscale:
             if dry_run:
                 continue
             try:
-                proxmox_api.nodes(action.node).lxc(action.vmid).config.put(**{action.resource: action.new})
+                if action.resource == "disk":
+                    if not LxcAutoscale._disk_space_ok(proxmox_api, action, config.reserve_disk_percent, prefix):
+                        continue
+                    proxmox_api.nodes(action.node).lxc(action.vmid).resize.put(disk="rootfs", size=f"{action.new}G")
+                else:
+                    proxmox_api.nodes(action.node).lxc(action.vmid).config.put(**{action.resource: action.new})
             except Exception as error:  # pylint: disable=broad-except
                 logger.error(f"{prefix}: changing {action.resource} of {action.guest} ({action.vmid}) failed: {error}")
                 continue
@@ -336,6 +393,8 @@ class LxcAutoscale:
                 if action.resource == "cores":
                     guest.cpu.used = guest.cpu.used * action.old / action.new
                     guest.cpu.total = action.new
+                elif action.resource == "disk":
+                    guest.disk.total = action.new * GB
                 else:
                     guest.memory.total = action.new * MB
 

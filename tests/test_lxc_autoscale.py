@@ -220,3 +220,105 @@ def test_build_report(tmp_path: Path) -> None:
     assert [(a["resource"], a["applied"]) for a in report["actions"]] == [("cores", True), ("memory", True)]
     disabled = _proxlb_config(tmp_path, enable=False)
     assert LxcAutoscale.build_report(disabled, {"ct1": guest}, []) == {"enabled": False, "dry_run": False, "containers": [], "actions": []}
+
+
+# ---- Disk (rootfs, grow only) ----
+
+def _disk_ct(size_gb: int, used_gb: float, vmid: int = 101) -> ProxLbData.Guest:
+    guest = _ct("ct1", vmid, cores=2, cpu_percent=50, memory_mb=1024, used_mb=500)
+    guest.disk.total = size_gb * GB
+    guest.disk.used = used_gb * GB
+    return guest
+
+
+def test_disk_not_scaled_unless_enabled() -> None:
+    assert _plan(_config(), _disk_ct(8, 7.9)) == []
+
+
+def test_disk_grows_to_target_with_min_increment() -> None:
+    config = _config(defaults={"scale_disk": True})
+    # 7/8 = 87.5% > 85%: ceil(7*100/70)=10 -> +2 GB
+    assert _plan(config, _disk_ct(8, 7)) == [("ct1", "disk", 8, 10)]
+    # 8.6/10 = 86%: ceil(8.6*100/70)=13 -> +3 GB
+    assert _plan(config, _disk_ct(10, 8.6)) == [("ct1", "disk", 10, 13)]
+    # below the threshold: nothing, and never shrunk
+    assert _plan(config, _disk_ct(20, 1)) == []
+
+
+def test_disk_capped_by_max_disk() -> None:
+    config = _config(defaults={"scale_disk": True, "max_disk": 12})
+    assert _plan(config, _disk_ct(10, 9.5)) == [("ct1", "disk", 10, 12)]
+    assert _plan(config, _disk_ct(12, 11.9)) == []
+    assert _plan(config, _disk_ct(40, 39)) == []  # larger than max_disk: left alone, never shrunk
+
+
+def test_disk_tier_overrides_defaults() -> None:
+    config = _config(lxc_containers=[], tiers={"big": {"lxc_containers": [101], "scale_disk": True, "max_disk": 100,
+                                                       "disk_min_increment": 10}})
+    assert _plan(config, _disk_ct(20, 18)) == [("ct1", "disk", 20, 30)]
+
+
+class FakeDiskApi:
+    def __init__(self, rootfs: str = "data:vm-101-disk-0,size=8G", total_gb: int = 100, avail_gb: int = 50) -> None:
+        self.rootfs, self.total, self.avail = rootfs, total_gb * GB, avail_gb * GB
+        self.resizes: list[tuple[str, int, dict[str, Any]]] = []
+
+    def nodes(self, node: str) -> Any:
+        outer = self
+
+        class _Resize:
+            def __init__(self, vmid: int) -> None:
+                self.vmid = vmid
+
+            def put(self, **kwargs: Any) -> None:
+                outer.resizes.append((node, self.vmid, kwargs))
+
+        class _Config:
+            @staticmethod
+            def get() -> dict[str, Any]:
+                return {"rootfs": outer.rootfs}
+
+            @staticmethod
+            def put(**kwargs: Any) -> None:
+                raise AssertionError(f"unexpected config change {kwargs}")
+
+        class _Lxc:
+            def __init__(self, vmid: int) -> None:
+                self.config = _Config()
+                self.resize = _Resize(vmid)
+
+        class _Status:
+            @staticmethod
+            def get() -> dict[str, Any]:
+                return {"total": outer.total, "avail": outer.avail}
+
+        class _Storage:
+            status = _Status()
+
+        class _Node:
+            @staticmethod
+            def lxc(vmid: int) -> _Lxc:
+                return _Lxc(vmid)
+
+            @staticmethod
+            def storage(_name: str) -> _Storage:
+                return _Storage()
+
+        return _Node()
+
+
+def test_run_resizes_rootfs(tmp_path: Path) -> None:
+    guest = _disk_ct(8, 7)
+    api = FakeDiskApi()
+    actions = LxcAutoscale.run(api, {"ct1": guest}, _nodes(), _proxlb_config(tmp_path, defaults={"scale_disk": True}))  # type: ignore[arg-type]
+    assert [(a.resource, a.applied) for a in actions] == [("disk", True)]
+    assert api.resizes == [("node1", 101, {"disk": "rootfs", "size": "10G"})]
+    assert guest.disk.total == 10 * GB
+
+
+def test_run_keeps_storage_reserve(tmp_path: Path) -> None:
+    guest = _disk_ct(8, 7)
+    api = FakeDiskApi(total_gb=100, avail_gb=11)  # +2 GB leaves 9 GB < 10% of 100 GB
+    actions = LxcAutoscale.run(api, {"ct1": guest}, _nodes(), _proxlb_config(tmp_path, defaults={"scale_disk": True}))  # type: ignore[arg-type]
+    assert [(a.resource, a.applied) for a in actions] == [("disk", False)]
+    assert api.resizes == [] and guest.disk.total == 8 * GB

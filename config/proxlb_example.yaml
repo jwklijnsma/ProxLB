@@ -108,13 +108,13 @@ service:
     format: hours
   log_level: INFO
 
-# Optional: vertical LXC autoscaling (cores/memory), see docs/03_configuration.md "LXC Autoscale".
-# The API user needs VM.Config.CPU and VM.Config.Memory.
+# Optional: vertical LXC autoscaling (cores/memory/root disk), see docs/03_configuration.md "LXC Autoscale".
+# The API user needs VM.Config.CPU and VM.Config.Memory (+ VM.Config.Disk, Datastore.AllocateSpace for scale_disk).
 # lxc_autoscale:
 #   enable: False
 #   dry_run: True                   # Only log decisions
 #   lxc_containers: [101]           # or tag containers with plb_autoscale / plb_autoscale_<tier>
-#   defaults: {max_cores: 4, min_memory: 512}
+#   defaults: {max_cores: 4, min_memory: 512, scale_disk: True, max_disk: 32}   # disk in GB, grow only
 #   tiers:
 #     databases: {lxc_containers: [110], min_cores: 2, max_cores: 8, min_memory: 4096}
 #   interval: 60                    # proxlb-agent: autoscale-only check every 60 s (0 = with the runs)
