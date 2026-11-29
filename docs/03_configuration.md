@@ -543,7 +543,8 @@ Differences to proxmox-lxc-autoscale: ProxLB only uses the Proxmox API (no SSH, 
 | Situation | Action |
 |---|---|
 | CPU (1h average) > `cpu_upper_threshold` | add `core_min_increment`..`core_max_increment` cores (enough to reach the middle of both thresholds), up to `max_cores` and the host's cores minus `reserve_cpu_percent` |
-| CPU < `cpu_lower_threshold` | remove 1 core, down to `min_cores`, only if the projected usage stays below the upper threshold |
+| CPU < `cpu_lower_threshold` | right-size in one step to the fewest cores that bring the usage to the middle of both thresholds, down to `min_cores` |
+| cores > `max_cores`, cores < `min_cores` or memory > `max_memory` | bring the container back within its limits in one step (`max_*` is enforced even with `scale_down: False`) |
 | Memory > `memory_upper_threshold` | add at least `memory_min_increment` MB (enough to reach the middle of both thresholds), up to `max_memory` and the free host memory minus `reserve_memory_percent` |
 | Memory < `memory_lower_threshold` | shrink to the size that keeps the usage in the middle of both thresholds, never below `min_memory`, and only when at least `min_decrease_chunk` MB is freed |
 
