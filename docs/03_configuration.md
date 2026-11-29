@@ -550,6 +550,8 @@ Differences to proxmox-lxc-autoscale: ProxLB only uses the Proxmox API (no SSH, 
 
 After a change, the container is left alone for `cooldown` seconds. `scale_down: False` only allows growing. Changes are applied live (`PUT /nodes/{node}/lxc/{vmid}/config`, no restart).
 
+**Checking more often than the balancing:** with `interval` (seconds, minimum 60) the ProxLB container's `proxlb-agent` also runs a quick autoscale-only check (`proxlb -a`, no balancing) on that interval, between the normal runs. These checks follow `lxc_autoscale.dry_run` only, not the balancing dry-run of scheduled runs (the `proxlb-active` tag), and they only preview while the cluster is degraded. The GUI shows the interval and the time of the last check. You can run the same check by hand with `proxlb -c /etc/proxlb/proxlb.yaml -a -j`. Note that the CPU value is still the average of the last hour: a check every minute reacts to memory right away and to CPU as that average moves.
+
 **Permissions:** the ProxLB API user needs `VM.Config.CPU` and `VM.Config.Memory` (on `/` or `/vms/<id>`):
 `pveum role modify ProxLB --privs Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate,VM.Config.CPU,VM.Config.Memory`
 (`proxlb-lxc.sh` / `proxlb-external` do this with `--autoscale` and keep these rights on later runs).
@@ -585,5 +587,6 @@ lxc_autoscale:
   reserve_cpu_percent: 10       # host cores never handed out to a single container
   reserve_memory_percent: 10    # host memory kept free
   cooldown: 600                 # seconds between changes of one container
+  interval: 60                  # proxlb-agent: autoscale-only check every 60 s (0 = only with the runs)
   state_file: /var/lib/proxlb/lxc_autoscale.json
 ```

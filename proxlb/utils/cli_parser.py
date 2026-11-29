@@ -60,6 +60,12 @@ class CliParser:
             required=False
         )
         self.parser.add_argument(
+            "-a", "--autoscale-only",
+            help="Only run the LXC autoscaling (no balancing) and exit",
+            action="store_true",
+            required=False
+        )
+        self.parser.add_argument(
             "-b", "--best-node",
             help="Returns the best next node",
             action="store_true",
