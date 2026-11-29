@@ -237,6 +237,12 @@ class Config(BaseModel):
             memory_min_increment: Optional[int] = Field(default=None, ge=1)  # MB
             min_decrease_chunk: Optional[int] = Field(default=None, ge=1)    # MB
             scale_down: Optional[bool] = None
+            # Disk (rootfs): grown live, never shrunk (LXC volumes cannot shrink online).
+            scale_disk: Optional[bool] = None
+            disk_upper_threshold: Optional[float] = Field(default=None, ge=1, le=100)
+            disk_target_threshold: Optional[float] = Field(default=None, ge=1, le=100)
+            disk_min_increment: Optional[int] = Field(default=None, ge=1)    # GB
+            max_disk: Optional[int] = Field(default=None, ge=1)              # GB
 
         class Tier(Limits):
             lxc_containers: list[int | str] = []
@@ -252,10 +258,14 @@ class Config(BaseModel):
             min_cores=1, max_cores=4, min_memory=512, max_memory=None,
             core_min_increment=1, core_max_increment=2,
             memory_min_increment=256, min_decrease_chunk=128, scale_down=True,
+            scale_disk=False, disk_upper_threshold=85, disk_target_threshold=70,
+            disk_min_increment=2, max_disk=32,
         ))
         tiers: dict[str, Tier] = {}
         reserve_cpu_percent: float = Field(default=10, ge=0, le=90)
         reserve_memory_percent: float = Field(default=10, ge=0, le=90)
+        # Free space kept on the storage of a container's rootfs when growing it.
+        reserve_disk_percent: float = Field(default=10, ge=0, le=90)
         cooldown: int = Field(default=600, ge=0)
         # Seconds between quick autoscale-only checks by proxlb-agent (0 = only
         # with the normal balancing runs). Values below 60 are raised to 60.
