@@ -1,0 +1,2 @@
+added:
+  - Add disk autoscaling to the LXC autoscale: grow the rootfs live up to max_disk (scale_disk, never shrinks, keeps reserve_disk_percent free on the storage).
