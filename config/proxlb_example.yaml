@@ -109,7 +109,7 @@ service:
   log_level: INFO
 
 # Optional: vertical LXC autoscaling (cores/memory/root disk), see docs/03_configuration.md "LXC Autoscale".
-# The API user needs VM.Config.CPU and VM.Config.Memory (+ VM.Config.Disk, Datastore.AllocateSpace for scale_disk).
+# The API user needs VM.Config.CPU and VM.Config.Memory (+ VM.Config.Disk, VM.Config.Options, Datastore.AllocateSpace for scale_disk).
 # lxc_autoscale:
 #   enable: False
 #   dry_run: True                   # Only log decisions
