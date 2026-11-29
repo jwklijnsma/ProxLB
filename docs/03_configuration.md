@@ -547,13 +547,14 @@ Differences to proxmox-lxc-autoscale: ProxLB only uses the Proxmox API (no SSH, 
 | cores > `max_cores`, cores < `min_cores` or memory > `max_memory` | bring the container back within its limits in one step (`max_*` is enforced even with `scale_down: False`) |
 | Memory > `memory_upper_threshold` | add at least `memory_min_increment` MB (enough to reach the middle of both thresholds), up to `max_memory` and the free host memory minus `reserve_memory_percent` |
 | Memory < `memory_lower_threshold` | shrink to the size that keeps the usage in the middle of both thresholds, never below `min_memory`, and only when at least `min_decrease_chunk` MB is freed |
+| Root disk > `disk_upper_threshold` (with `scale_disk: True`) | grow the rootfs live to the size that brings the usage to `disk_target_threshold`, at least `disk_min_increment` GB, never above `max_disk` GB. Skipped when the rootfs storage would keep less than `reserve_disk_percent` free. Disks are **never shrunk** (also not when they are larger than `max_disk`) |
 
-After a change, the container is left alone for `cooldown` seconds. `scale_down: False` only allows growing. Changes are applied live (`PUT /nodes/{node}/lxc/{vmid}/config`, no restart).
+After a change, the container is left alone for `cooldown` seconds. `scale_down: False` only allows growing. Changes are applied live (`PUT /nodes/{node}/lxc/{vmid}/config`, for disks `PUT /nodes/{node}/lxc/{vmid}/resize`, no restart). Disk scaling is off by default (`scale_disk: False`); only the rootfs is grown, mount points are left alone.
 
 **Checking more often than the balancing:** with `interval` (seconds, minimum 60) the ProxLB container's `proxlb-agent` also runs a quick autoscale-only check (`proxlb -a`, no balancing) on that interval, between the normal runs. These checks follow `lxc_autoscale.dry_run` only, not the balancing dry-run of scheduled runs (the `proxlb-active` tag), and they only preview while the cluster is degraded. The GUI shows the interval and the time of the last check. You can run the same check by hand with `proxlb -c /etc/proxlb/proxlb.yaml -a -j`. Note that the CPU value is still the average of the last hour: a check every minute reacts to memory right away and to CPU as that average moves.
 
-**Permissions:** the ProxLB API user needs `VM.Config.CPU` and `VM.Config.Memory` (on `/` or `/vms/<id>`):
-`pveum role modify ProxLB --privs Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate,VM.Config.CPU,VM.Config.Memory`
+**Permissions:** the ProxLB API user needs `VM.Config.CPU` and `VM.Config.Memory`, and for disk scaling `VM.Config.Disk` and `Datastore.AllocateSpace` (on `/`, or `/vms/<id>` plus `/storage/<id>`):
+`pveum role modify ProxLB --privs Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,Datastore.AllocateSpace`
 (`proxlb-lxc.sh` / `proxlb-external` do this with `--autoscale` and keep these rights on later runs).
 
 #### Example Configuration
@@ -577,6 +578,11 @@ lxc_autoscale:
     memory_min_increment: 256   # MB
     min_decrease_chunk: 128     # MB
     scale_down: True
+    scale_disk: False           # grow the rootfs when it fills up (never shrinks)
+    disk_upper_threshold: 85    # % used that triggers growing
+    disk_target_threshold: 70   # % used after growing
+    disk_min_increment: 2       # GB
+    max_disk: 32                # GB, never grown beyond this
   tiers:                        # override any default per group of containers
     databases:
       lxc_containers: [110, 111]   # or tag the containers with plb_autoscale_databases
@@ -586,6 +592,7 @@ lxc_autoscale:
       scale_down: False
   reserve_cpu_percent: 10       # host cores never handed out to a single container
   reserve_memory_percent: 10    # host memory kept free
+  reserve_disk_percent: 10      # free space kept on the rootfs storage when growing a disk
   cooldown: 600                 # seconds between changes of one container
   interval: 60                  # proxlb-agent: autoscale-only check every 60 s (0 = only with the runs)
   state_file: /var/lib/proxlb/lxc_autoscale.json
