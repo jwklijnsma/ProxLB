@@ -78,12 +78,38 @@ def test_cpu_capped_by_max_cores_and_host_reservation() -> None:
 
 def test_cpu_scale_down_only_when_safe() -> None:
     guest = _ct("ct1", 101, cores=4, cpu_percent=10, memory_mb=1024, used_mb=500)
-    assert _plan(_config(), guest) == [("ct1", "cores", 4, 3)]
+    # 0.4 cores in use -> ceil(0.4*100/50) = 1 core, in one step
+    assert _plan(_config(), guest) == [("ct1", "cores", 4, 1)]
+    guest = _ct("ct1", 101, cores=4, cpu_percent=15, memory_mb=1024, used_mb=500)
+    # 0.6 cores in use -> ceil(1.2) = 2 cores
+    assert _plan(_config(), guest) == [("ct1", "cores", 4, 2)]
     guest = _ct("ct1", 101, cores=1, cpu_percent=5, memory_mb=1024, used_mb=500)
     assert _plan(_config(), guest) == []  # min_cores
     config = _config(defaults={"scale_down": False})
     guest = _ct("ct1", 101, cores=4, cpu_percent=10, memory_mb=1024, used_mb=500)
     assert _plan(config, guest) == []
+
+
+def test_cores_above_max_cores_are_right_sized_in_one_step() -> None:
+    # idle container with 12 cores and max_cores 4 -> straight to min_cores
+    guest = _ct("ct1", 101, cores=12, cpu_percent=0, memory_mb=1024, used_mb=500)
+    assert _plan(_config(), guest) == [("ct1", "cores", 12, 1)]
+    # busy container above max_cores is clamped to max_cores
+    guest = _ct("ct1", 101, cores=12, cpu_percent=90, memory_mb=1024, used_mb=500)
+    assert _plan(_config(), guest) == [("ct1", "cores", 12, 4)]
+    # also without scale_down: max_cores is a hard limit
+    guest = _ct("ct1", 101, cores=12, cpu_percent=0, memory_mb=1024, used_mb=500)
+    assert _plan(_config(defaults={"scale_down": False}), guest) == [("ct1", "cores", 12, 4)]
+
+
+def test_cores_below_min_cores_are_raised() -> None:
+    guest = _ct("ct1", 101, cores=1, cpu_percent=5, memory_mb=1024, used_mb=500)
+    assert _plan(_config(defaults={"min_cores": 2}), guest) == [("ct1", "cores", 1, 2)]
+
+
+def test_memory_above_max_memory_is_clamped() -> None:
+    guest = _ct("ct1", 101, cores=1, cpu_percent=50, memory_mb=4096, used_mb=1500)
+    assert _plan(_config(defaults={"max_memory": 2048}), guest) == [("ct1", "memory", 4096, 2048)]
 
 
 def test_memory_scale_up_to_target() -> None:
