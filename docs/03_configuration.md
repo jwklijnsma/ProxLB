@@ -553,8 +553,8 @@ After a change, the container is left alone for `cooldown` seconds. `scale_down:
 
 **Checking more often than the balancing:** with `interval` (seconds, minimum 60) the ProxLB container's `proxlb-agent` also runs a quick autoscale-only check (`proxlb -a`, no balancing) on that interval, between the normal runs. These checks follow `lxc_autoscale.dry_run` only, not the balancing dry-run of scheduled runs (the `proxlb-active` tag), and they only preview while the cluster is degraded. The GUI shows the interval and the time of the last check. You can run the same check by hand with `proxlb -c /etc/proxlb/proxlb.yaml -a -j`. Note that the CPU value is still the average of the last hour: a check every minute reacts to memory right away and to CPU as that average moves.
 
-**Permissions:** the ProxLB API user needs `VM.Config.CPU` and `VM.Config.Memory`, and for disk scaling `VM.Config.Disk` and `Datastore.AllocateSpace` (on `/`, or `/vms/<id>` plus `/storage/<id>`):
-`pveum role modify ProxLB --privs Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,Datastore.AllocateSpace`
+**Permissions:** the ProxLB API user needs `VM.Config.CPU` and `VM.Config.Memory`, and for disk scaling `VM.Config.Disk`, `VM.Config.Options` (Proxmox checks it on LXC resize) and `Datastore.AllocateSpace` (on `/`, or `/vms/<id>` plus `/storage/<id>`):
+`pveum role modify ProxLB --privs Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Options,Datastore.AllocateSpace`
 (`proxlb-lxc.sh` / `proxlb-external` do this with `--autoscale` and keep these rights on later runs).
 
 #### Example Configuration
