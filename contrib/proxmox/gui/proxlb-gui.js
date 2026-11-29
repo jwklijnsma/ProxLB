@@ -113,6 +113,29 @@
                 (p === null ? '' : ' <span style="float:right">' + p.toFixed(0) + ' %</span>') + bar + '</div>';
         },
 
+        // Normalise an autoscale container row to the old (format 1) layout:
+        // [vmid, name, node, tier, cores, min_cores, max_cores, cpu%, memory_mb,
+        //  min_memory, max_memory, memory%, [cpu_lo, cpu_hi], [mem_lo, mem_hi]]
+        autoscaleRow: function(as, row) {
+            if (!as || as.f !== 2) {
+                return row;
+            }
+            // format 2: [vmid, name, tier, cores, cpu%, memory_mb, memory%], limits in as.T
+            let lim = (as.T || {})[row[2]] || [];
+            return [row[0], row[1], '', row[2], row[3], lim[0], lim[1], row[4], row[5],
+                lim[2], lim[3], row[6], lim[4], lim[5]];
+        },
+
+        // "checked every 1 min, last 20s ago" for the autoscale panel
+        autoscaleCheck: function(as) {
+            if (!as || !as.i) {
+                return gettext('checked with every run');
+            }
+            let every = as.i % 60 === 0 ? (as.i / 60) + ' min' : as.i + ' s';
+            return gettext('checked every') + ' ' + every +
+                (as.t ? ', ' + gettext('last') + ' ' + PLB.ago(as.t) : '');
+        },
+
         badge: function(text, color) {
             return '<span style="display:inline-block;padding:1px 7px;border-radius:9px;color:#fff;' +
                 'background:' + color + ';font-size:11px;font-weight:600;line-height:16px;vertical-align:middle">' + Ext.htmlEncode(text) + '</span>';
@@ -467,9 +490,12 @@
                         ' <span style="opacity:0.6">' + Ext.htmlEncode(a[6] || '') + '</span>';
                 }
             });
-            me.scaleStore.loadData((as && as.c || []).map((c) => {
+            me.scaleStore.loadData((as && as.c || []).map((row) => {
+                // format 2 (agent >= 1.4): [vmid, name, tier, cores, cpu%, memory_mb, memory%]
+                // with the limits per tier in as.T; older agents send
                 // [vmid, name, node, tier, cores, min_cores, max_cores, cpu%, memory_mb,
                 //  min_memory, max_memory, memory%, [cpu_lo, cpu_hi], [mem_lo, mem_hi]]
+                let c = PLB.autoscaleRow(as, row);
                 let live = liveCt[c[0]];
                 let running = live && live.status === 'running';
                 return {
@@ -493,6 +519,7 @@
                     let applied = (as.p || []).filter((a) => a[5]).length;
                     let planned = (as.p || []).filter((a) => !a[5]).length;
                     title += ' - ' + (as.dry ? gettext('dry-run (only shows what it would change)') : gettext('active')) +
+                        ' - ' + PLB.autoscaleCheck(as) +
                         ' - ' + as.n + ' ' + gettext('container(s)') +
                         (applied ? ', ' + applied + ' ' + gettext('change(s) in the last run') : '') +
                         (planned && as.dry ? ', ' + planned + ' ' + gettext('change(s) planned') : '') +
@@ -585,7 +612,7 @@
                     let last = (as.h || []).slice(-1)[0];
                     lines.push('<b>' + gettext('LXC autoscale') + ':</b> ' +
                         (as.dry ? PLB.badge(gettext('dry-run'), '#337ab7') : PLB.badge(gettext('on'), '#5cb85c')) + ' ' +
-                        as.n + ' ' + gettext('container(s)') +
+                        as.n + ' ' + gettext('container(s)') + ' &middot; ' + PLB.autoscaleCheck(as) +
                         (last ? ' &middot; ' + gettext('last change') + ': ' + Ext.htmlEncode(last[2]) + ' ' + last[3] + ' ' +
                             last[4] + ' &rarr; ' + last[5] + (last[3] === 'memory' ? ' MiB' : '') + ' (' + PLB.ago(last[0]) + ')' : ''));
                 }

@@ -117,6 +117,7 @@ service:
 #   defaults: {max_cores: 4, min_memory: 512}
 #   tiers:
 #     databases: {lxc_containers: [110], min_cores: 2, max_cores: 8, min_memory: 4096}
+#   interval: 60                    # proxlb-agent: autoscale-only check every 60 s (0 = with the runs)
 
 # Optional, experimental: power management (standby of nodes on low load, Wake-on-LAN on high load)
 # See docs/03_configuration.md "Power Management (experimental)".
