@@ -168,7 +168,9 @@ class TestAutoscaleStatus(unittest.TestCase):
         block = st["as"]
         self.assertEqual(block["on"], 1)
         self.assertEqual(block["dry"], 0)
-        self.assertEqual(block["c"][0][:5], [101, "web1", "pve1", "default", 2])
+        self.assertEqual(block["f"], 2)
+        self.assertEqual(block["c"][0], [101, "web1", "default", 2, 91.0, 1900, 48.0])
+        self.assertEqual(block["T"], {"default": [1, 4, 512, None, [20, 80], [20, 80]]})
         self.assertEqual(block["p"], [[101, "web1", "cores", 1, 2, 1, "cpu 91.0% > 80%"]])
         self.assertEqual(block["h"], [[10, 102, "db1", "memory", 512, 1024], [50, 101, "web1", "cores", 1, 2]])
 
@@ -179,6 +181,29 @@ class TestAutoscaleStatus(unittest.TestCase):
         st["moves"] = [[i, "x" * 40, "vm", "pve-node-long-name", "pve-node-other"] for i in range(200)]
         text = agent.render_description(st)
         self.assertLessEqual(len(text.encode("utf-8")), agent.DESCRIPTION_LIMIT)
+
+    def test_66_containers_fit_without_trimming(self) -> None:
+        data = json.loads(json.dumps(AUTOSCALE_DATA))
+        base = data["autoscale"]["containers"][0]
+        data["autoscale"]["containers"] = [dict(base, vmid=100 + i, name=f"container-{i:02d}") for i in range(66)]
+        st = agent.build_status(data, [], dry_run=False, trigger="schedule", started=1, finished=2, rc=0, cfg=CFG)
+        text = agent.render_description(st)
+        start = text.index(agent.STATUS_MARKER) + len(agent.STATUS_MARKER)
+        self.assertEqual(len(json.loads(text[start:-3])["as"]["c"]), 66)
+
+    def test_autoscale_interval(self) -> None:
+        self.assertEqual(agent.autoscale_interval({}), 0)
+        self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": True}}), 0)
+        self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": True, "interval": 60}}), 60)
+        self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": True, "interval": 5}}), 60)
+        self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": False, "interval": 60}}), 0)
+
+    def test_notes_show_autoscale_line(self) -> None:
+        st = agent.build_status(AUTOSCALE_DATA, [], dry_run=False, trigger="schedule", started=1,
+                                finished=2, rc=0, cfg=CFG)
+        st["as"]["i"] = 60
+        st["as"]["t"] = 2
+        self.assertIn("checked every 60 s", agent.render_description(st))
 
 
 class TestClusterDegraded(unittest.TestCase):
@@ -353,6 +378,46 @@ class TestAgentLoop(unittest.TestCase):
                 self.make_agent(tmp, [], {"ctid": None})
             with self.assertRaises(ValueError):
                 self.make_agent(tmp, [], {"guest_type": "vm"})
+
+    def make_autoscale_agent(self, tmp: str, tags: list[str]) -> Any:
+        a = self.make_agent(tmp, tags)
+        cfg = dict(CFG, lxc_autoscale={"enable": True, "dry_run": False, "interval": 60})
+        (Path(tmp) / "proxlb.yaml").write_text(json.dumps(cfg))
+        (Path(tmp) / "out.json").write_text(json.dumps({"autoscale": AUTOSCALE_DATA["autoscale"]}, indent=4))
+        fake = Path(tmp) / "fake_python"
+        fake.write_text("#!/bin/sh\n" f"echo \"$@\" > {Path(tmp) / 'args'}\n" f"cat {Path(tmp) / 'out.json'}\n")
+        a.startup_run_done = True
+        a.next_autoscale = 0
+        return a
+
+    def test_autoscale_check_runs_between_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.make_autoscale_agent(tmp, ["proxlb"])
+            a.status["trigger"] = "schedule"
+            a.tick()
+            args = (Path(tmp) / "args").read_text().split()
+            self.assertIn("-a", args)
+            self.assertNotIn("-d", args)  # follows lxc_autoscale.dry_run, not the balancing dry-run
+            self.assertEqual(a.status["as"]["i"], 60)
+            self.assertEqual(a.status["as"]["p"][0][2], "cores")
+            self.assertEqual(a.status["trigger"], "schedule")  # the last balancing run is kept
+            self.assertGreater(a.next_autoscale, 0)
+            a.pve.set_description.assert_called()
+
+    def test_autoscale_check_is_dry_run_when_degraded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.make_autoscale_agent(tmp, ["proxlb"])
+            a.pve.cluster_state.return_value = (
+                "pve1", ["proxlb"], HEALTHY + [{"type": "node", "node": "pve3", "status": "offline"}])
+            a.tick()
+            self.assertIn("-d", (Path(tmp) / "args").read_text().split())
+
+    def test_autoscale_check_not_due(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.make_autoscale_agent(tmp, ["proxlb"])
+            a.next_autoscale = agent.now_ts() + 60
+            a.tick()
+            self.assertFalse((Path(tmp) / "args").exists())
 
     def test_idle_tick_does_not_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
