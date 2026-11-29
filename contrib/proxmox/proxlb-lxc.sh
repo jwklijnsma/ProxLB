@@ -344,7 +344,7 @@ ROLE_PRIVS="Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate"
 # role already has these rights (keep them on re-runs), add VM.Config.CPU/Memory.
 if [ "$AUTOSCALE" = 1 ] || pveum role list --output-format json \
         | json_get 'exit(!(grep { $_->{roleid} eq "ProxLB" && ($_->{privs} // "") =~ /VM\.Config\.CPU/ } @$d))'; then
-    ROLE_PRIVS="$ROLE_PRIVS,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,Datastore.AllocateSpace"
+    ROLE_PRIVS="$ROLE_PRIVS,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Options,Datastore.AllocateSpace"
 fi
 if pveum role list --output-format json | json_get 'exit(!(grep { $_->{roleid} eq "ProxLB" } @$d))'; then
     pveum role modify ProxLB --privs "$ROLE_PRIVS"
