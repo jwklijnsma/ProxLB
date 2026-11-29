@@ -84,8 +84,11 @@ class LxcAutoscale:
         and `core_max_increment`, enough to bring the usage back to the middle
         of both thresholds), up to `max_cores` and the host's cores minus
         `reserve_cpu_percent`.
-      * CPU below `cpu_lower_threshold`: remove one core, down to `min_cores`, if
-        the projected usage stays below the upper threshold.
+      * CPU below `cpu_lower_threshold`: right-size in one step to the fewest
+        cores that keep the usage in the middle of both thresholds, down to
+        `min_cores`.
+      * Containers outside `min_cores`/`max_cores`/`max_memory` are brought back
+        within those limits (`max_*` is also enforced when `scale_down` is off).
       * Memory above `memory_upper_threshold`: add at least `memory_min_increment`
         MB, up to `max_memory` and the free host memory minus `reserve_memory_percent`.
       * Memory below `memory_lower_threshold`: remove at least `min_decrease_chunk`
@@ -171,12 +174,26 @@ class LxcAutoscale:
                     guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores, new=new_cores,
                     usage_percent=round(cpu_percent, 1), tier=limits.tier,
                     reason=f"cpu {cpu_percent:.1f}% > {limits.cpu_upper_threshold:g}%"))
-            elif (limits.scale_down and cpu_percent < limits.cpu_lower_threshold and cores > limits.min_cores
-                  and cores * cpu_percent / (cores - 1) < limits.cpu_upper_threshold):
+            elif cores < limits.min_cores and limits.min_cores <= max_cores:
                 actions.append(ScaleAction(
-                    guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores, new=cores - 1,
-                    usage_percent=round(cpu_percent, 1), tier=limits.tier,
-                    reason=f"cpu {cpu_percent:.1f}% < {limits.cpu_lower_threshold:g}%"))
+                    guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores,
+                    new=limits.min_cores, usage_percent=round(cpu_percent, 1), tier=limits.tier,
+                    reason=f"cores {cores} < min_cores {limits.min_cores}"))
+            elif cores > max_cores or (limits.scale_down and cpu_percent < limits.cpu_lower_threshold
+                                       and cores > limits.min_cores):
+                # Right-size in one step: the fewest cores that bring the usage
+                # back to the middle of both thresholds, within min/max_cores.
+                cores_in_use = cores * cpu_percent / 100
+                needed = math.ceil(cores_in_use * 100 / max(target_cpu, 1))
+                new_cores = min(max(needed, limits.min_cores, 1), max_cores)
+                if not limits.scale_down:
+                    new_cores = max_cores  # only enforce the limit, never shrink below it
+                if new_cores < cores:
+                    reason = (f"cores {cores} > max_cores {max_cores}" if cores > max_cores
+                              else f"cpu {cpu_percent:.1f}% < {limits.cpu_lower_threshold:g}%")
+                    actions.append(ScaleAction(
+                        guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores,
+                        new=new_cores, usage_percent=round(cpu_percent, 1), tier=limits.tier, reason=reason))
 
             # ---- Memory ----
             memory_mb = int(guest.memory.total // MB)
@@ -203,8 +220,15 @@ class LxcAutoscale:
                 else:
                     logger.info(f"LXC autoscale: {guest.name} ({guest.id}) needs memory, but max_memory or the host "
                                 f"reservation is reached (memory {memory_percent:.1f}%).")
+            elif limits.max_memory is not None and memory_mb > limits.max_memory:
+                actions.append(ScaleAction(
+                    guest=guest.name, vmid=guest.id, node=guest.node_current, resource="memory", old=memory_mb,
+                    new=max(limits.max_memory, limits.min_memory), usage_percent=round(memory_percent, 1),
+                    tier=limits.tier, reason=f"memory {memory_mb} MB > max_memory {limits.max_memory} MB"))
             elif limits.scale_down and memory_percent < limits.memory_lower_threshold and memory_mb > limits.min_memory:
                 floor = max(limits.min_memory, math.ceil(used_mb * 100 / max(target_memory, 1)))
+                if limits.max_memory is not None:
+                    floor = min(floor, limits.max_memory)
                 decrease = memory_mb - floor
                 if decrease >= limits.min_decrease_chunk:
                     actions.append(ScaleAction(
