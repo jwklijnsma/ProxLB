@@ -257,6 +257,9 @@ class Config(BaseModel):
         reserve_cpu_percent: float = Field(default=10, ge=0, le=90)
         reserve_memory_percent: float = Field(default=10, ge=0, le=90)
         cooldown: int = Field(default=600, ge=0)
+        # Seconds between quick autoscale-only checks by proxlb-agent (0 = only
+        # with the normal balancing runs). Values below 60 are raised to 60.
+        interval: int = Field(default=0, ge=0)
         state_file: str = "/var/lib/proxlb/lxc_autoscale.json"
 
     class PowerManagement(BaseModel):

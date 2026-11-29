@@ -13,6 +13,8 @@ __license__ = "GPL-3.0"
 
 
 import logging
+import json
+import sys
 import signal
 import time
 
@@ -119,6 +121,13 @@ while True:
         # Optional vertical autoscaling of LXC containers (cores/memory), before
         # the groups are built so that balancing uses the new sizes
         autoscale_actions = LxcAutoscale.run(proxmox_api, guests, nodes, proxlb_config, cli_args.dry_run)
+        if cli_args.autoscale_only:
+            # Quick autoscale check (proxlb-agent runs this every lxc_autoscale.interval):
+            # no balancing, power management or solver, just the autoscale report.
+            report = LxcAutoscale.build_report(proxlb_config, guests, autoscale_actions, cli_args.dry_run)
+            if cli_args.json:
+                print(json.dumps({"autoscale": report}, indent=4))
+            sys.exit(0)
         groups = Groups.get_groups(guests, nodes)
 
         # Merge obtained objects from the Proxmox cluster for further usage

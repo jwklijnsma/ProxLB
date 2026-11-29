@@ -23,6 +23,10 @@ How it works
 * ProxLB on another machine: the status lives in a small "anchor" VM
   (no disks, never started) with the tag ``proxlb`` - set ``guest_type: qemu``
   and ``vmid`` (see contrib/proxmox/proxlb-external.sh).
+* LXC autoscale: with ``lxc_autoscale.interval`` (seconds) the agent also runs a
+  quick autoscale-only check (``python -m proxlb -a -j``) on that interval,
+  between the normal runs. It follows ``lxc_autoscale.dry_run`` only (not the
+  balancing dry-run) and is a dry-run while the cluster is degraded.
 * Local triggers also work: ``touch /var/lib/proxlb/trigger-dryrun`` or
   ``/var/lib/proxlb/trigger-run`` (see ``proxlb-ctl``).
 """
@@ -47,7 +51,7 @@ import yaml
 
 Json = dict[str, Any]
 
-AGENT_VERSION = "1.3.0"
+AGENT_VERSION = "1.4.0"
 STATUS_MARKER = "<!--proxlb-status:"
 TAG_CMD_DRYRUN = "proxlb-cmd-dryrun"
 TAG_CMD_RUN = "proxlb-cmd-run"
@@ -56,7 +60,7 @@ TLS_RELAX_DIR = Path(__file__).resolve().parent / "tls-relax"
 DESCRIPTION_LIMIT = 7800          # PVE limits the description to 8 KiB
 HEARTBEAT_SECONDS = 300
 MAX_MOVES = 80
-MAX_AUTOSCALE_CTS = 60             # containers shown in the LXC autoscale panel
+MAX_AUTOSCALE_CTS = 120            # containers shown in the LXC autoscale panel
 MAX_AUTOSCALE_HISTORY = 15         # applied autoscale changes kept over runs
 
 log = logging.getLogger("proxlb-agent")
@@ -99,6 +103,21 @@ def schedule_seconds(cfg: Json) -> int:
     fmt = str(sched.get("format", "hours")).lower()
     seconds = interval * 60 if fmt.startswith("min") else interval * 3600
     return max(seconds, 300)
+
+
+MIN_AUTOSCALE_INTERVAL = 60
+
+
+def autoscale_interval(cfg: Json) -> int:
+    """Seconds between autoscale-only checks, 0 when off."""
+    autoscale = cfg.get("lxc_autoscale") or {}
+    if not autoscale.get("enable"):
+        return 0
+    try:
+        interval = int(autoscale.get("interval") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(interval, MIN_AUTOSCALE_INTERVAL) if interval > 0 else 0
 
 
 def oneshot_config(cfg: Json) -> Json:
@@ -147,25 +166,32 @@ def cluster_degraded(resources: list[Json], ignore_nodes: list[str]) -> Optional
 def build_autoscale(data: Optional[Json], finished: int, history: Optional[list[Any]] = None) -> Optional[Json]:
     """Compact LXC autoscale block for the GUI (see proxlb-gui.js).
 
-    c: [vmid, name, node, tier, cores, min_cores, max_cores, cpu%, memory_mb,
-        min_memory, max_memory, memory%, [cpu_lo, cpu_hi], [mem_lo, mem_hi]]
+    f: format version (2)
+    T: limits per tier {tier: [min_cores, max_cores, min_memory, max_memory,
+       [cpu_lo, cpu_hi], [mem_lo, mem_hi]]}
+    c: containers [vmid, name, tier, cores, cpu%, memory_mb, memory%]
+       (the GUI takes node and live usage from the cluster resources)
     p: planned/performed actions of the last run [vmid, name, resource, old, new, applied, reason]
     h: applied actions over the last runs [ts, vmid, name, resource, old, new]
+    t: time of the last autoscale check, i: check interval in seconds (0 = with the runs)
     """
     report = (data or {}).get("autoscale") or {}
     history = list(history or [])
     if not report.get("enabled"):
         return {"on": 0, "h": history[-MAX_AUTOSCALE_HISTORY:]} if history else None
-    cts = [[c.get("vmid"), c.get("name"), c.get("node"), c.get("tier"), c.get("cores"),
-            c.get("min_cores"), c.get("max_cores"), c.get("cpu_percent"), c.get("memory_mb"),
-            c.get("min_memory"), c.get("max_memory"), c.get("memory_percent"),
-            c.get("cpu_thresholds"), c.get("memory_thresholds")]
-           for c in report.get("containers") or []]
+    tiers: dict[str, list[Any]] = {}
+    cts = []
+    for c in report.get("containers") or []:
+        tier = str(c.get("tier") or "default")
+        tiers.setdefault(tier, [c.get("min_cores"), c.get("max_cores"), c.get("min_memory"),
+                                c.get("max_memory"), c.get("cpu_thresholds"), c.get("memory_thresholds")])
+        cts.append([c.get("vmid"), c.get("name"), tier, c.get("cores"), c.get("cpu_percent"),
+                    c.get("memory_mb"), c.get("memory_percent")])
     planned = [[a.get("vmid"), a.get("guest"), a.get("resource"), a.get("old"), a.get("new"),
                 1 if a.get("applied") else 0, a.get("reason")]
                for a in report.get("actions") or []]
     history += [[finished, a[0], a[1], a[2], a[3], a[4]] for a in planned if a[5]]
-    return {"on": 1, "dry": 1 if report.get("dry_run") else 0, "n": len(cts),
+    return {"on": 1, "f": 2, "dry": 1 if report.get("dry_run") else 0, "n": len(cts), "T": tiers,
             "c": cts[:MAX_AUTOSCALE_CTS], "p": planned[:MAX_AUTOSCALE_CTS],
             "h": history[-MAX_AUTOSCALE_HISTORY:]}
 
@@ -234,6 +260,14 @@ def fmt_time(ts: Optional[int]) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
 
 
+def autoscale_line(autoscale: Optional[Json]) -> str:
+    if not autoscale or not autoscale.get("on"):
+        return "off"
+    mode = "dry-run" if autoscale.get("dry") else "on"
+    every = f"checked every {autoscale['i']} s" if autoscale.get("i") else "checked with every run"
+    return f"{mode}, {autoscale.get('n', 0)} container(s), {every}, last check {fmt_time(autoscale.get('t'))}"
+
+
 def render_description(status: Json) -> str:
     """Markdown for the container Notes + machine readable JSON comment."""
     def build(st: Json) -> str:
@@ -258,6 +292,7 @@ def render_description(status: Json) -> str:
             f"| Automatic balancing | {auto} |",
             f"| Cluster | {'degraded - balancing paused: ' + st['paused'] if st.get('paused') else 'healthy'} |",
             f"| Next scheduled run | {fmt_time(st.get('next_run'))} |",
+            f"| LXC autoscale | {autoscale_line(st.get('as'))} |",
             f"| Method | {st.get('method')} / {st.get('mode')} (balanciness {st.get('balanciness')}) |",
             f"| ProxLB runs on | {st.get('host') or '-'} |",
             "",
@@ -398,6 +433,7 @@ class Agent:
         self.api_cfg: Json = dict(self.cfg.get("proxmox_api") or {})
         self.status: Json = self.load_last_status()
         self.next_run = now_ts() + schedule_seconds(self.cfg)
+        self.next_autoscale = now_ts() + autoscale_interval(self.cfg)
         self.last_publish = 0
         self.published_text = ""
         self.stop = False
@@ -453,28 +489,7 @@ class Agent:
         self.publish(node, auto, force=True)
         log.info("starting ProxLB run (dry_run=%s, trigger=%s)", dry_run, trigger)
 
-        fd, tmp_cfg = tempfile.mkstemp(prefix="proxlb-oneshot-", suffix=".yaml")
-        try:
-            with os.fdopen(fd, "w") as fh:
-                yaml.safe_dump(oneshot_config(self.cfg), fh)
-            cmd = [self.python, "-m", "proxlb", "-c", tmp_cfg, "-j"]
-            if dry_run:
-                cmd.append("-d")
-            env = dict(os.environ)
-            if self.tls_relax_dir:
-                env["PYTHONPATH"] = os.pathsep.join(
-                    p for p in (self.tls_relax_dir, env.get("PYTHONPATH")) if p)
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, env=env,
-                                      timeout=self.run_timeout, check=False)
-                stdout, rc = proc.stdout, proc.returncode
-                stderr = proc.stderr
-            except subprocess.TimeoutExpired as err:
-                stdout = err.stdout.decode() if isinstance(err.stdout, bytes) else (err.stdout or "")
-                stderr, rc = "run timed out", -1
-        finally:
-            os.unlink(tmp_cfg)
-
+        stdout, stderr, rc = self.exec_proxlb(["-d"] if dry_run else [], self.run_timeout)
         data, log_lines = extract_json(stdout)
         if stderr.strip():
             log_lines += [f"x - ProxLB - ERROR - {ln}" for ln in stderr.strip().splitlines()[-5:]]
@@ -489,9 +504,62 @@ class Agent:
         self.status = build_status(data, log_lines, dry_run=dry_run, trigger=trigger,
                                    started=started, finished=now_ts(), rc=rc, cfg=self.cfg,
                                    autoscale_history=history)
+        if self.status.get("as"):
+            self.status["as"]["t"] = self.status["finished"]
+            self.status["as"]["i"] = autoscale_interval(self.cfg)
         self.status["paused"] = self.paused
         self.save_status()
         log.info("ProxLB run finished: ok=%s moves=%s", self.status["ok"], self.status["moves_total"])
+
+    def exec_proxlb(self, extra_args: list[str], timeout: int) -> tuple[str, str, int]:
+        """Run ProxLB once with the current config; return stdout, stderr, exit code."""
+        fd, tmp_cfg = tempfile.mkstemp(prefix="proxlb-oneshot-", suffix=".yaml")
+        try:
+            with os.fdopen(fd, "w") as fh:
+                yaml.safe_dump(oneshot_config(self.cfg), fh)
+            cmd = [self.python, "-m", "proxlb", "-c", tmp_cfg, "-j", *extra_args]
+            env = dict(os.environ)
+            if self.tls_relax_dir:
+                env["PYTHONPATH"] = os.pathsep.join(
+                    p for p in (self.tls_relax_dir, env.get("PYTHONPATH")) if p)
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, env=env,
+                                      timeout=timeout, check=False)
+                return proc.stdout, proc.stderr, proc.returncode
+            except subprocess.TimeoutExpired as err:
+                stdout = err.stdout.decode() if isinstance(err.stdout, bytes) else (err.stdout or "")
+                return stdout, "run timed out", -1
+        finally:
+            os.unlink(tmp_cfg)
+
+    def run_autoscale(self) -> bool:
+        """Quick autoscale-only check. Returns True when the status changed."""
+        self.cfg = self.load_cfg()
+        interval = autoscale_interval(self.cfg)
+        if not interval:
+            return False
+        # Never resize while HA recovers guests or a node is offline.
+        stdout, stderr, rc = self.exec_proxlb(["-a"] + (["-d"] if self.paused else []),
+                                              max(interval * 5, 300))
+        data, log_lines = extract_json(stdout)
+        for line in log_lines:
+            if "LXC autoscale" in line or " - ERROR - " in line or " - CRITICAL - " in line:
+                print(line, flush=True)
+        if data is None:
+            log.error("autoscale check failed (exit code %s): %s", rc,
+                      (stderr.strip().splitlines() or ["no output"])[-1])
+            return False
+        finished = now_ts()
+        history = (self.status.get("as") or {}).get("h") or []
+        autoscale = build_autoscale(data, finished, history)
+        if autoscale is None:
+            self.status.pop("as", None)
+        else:
+            autoscale["t"] = finished
+            autoscale["i"] = interval
+            self.status["as"] = autoscale
+        self.save_status()
+        return True
 
     # -- main loop ------------------------------------------------------------
     def take_local_trigger(self) -> Optional[str]:
@@ -565,16 +633,21 @@ class Agent:
         elif now_ts() >= self.next_run:
             self.run_proxlb(not auto, "schedule", node, auto)
             self.next_run = now_ts() + schedule_seconds(self.cfg)
+        elif autoscale_interval(self.cfg) and now_ts() >= self.next_autoscale:
+            ran = self.run_autoscale()
         else:
             ran = False
+        if ran or not autoscale_interval(self.cfg):
+            self.next_autoscale = now_ts() + autoscale_interval(self.cfg)
         self.startup_run_done = True
         self.publish(node, auto, force=ran)
 
     def loop(self) -> None:
         signal.signal(signal.SIGTERM, self._sigterm)
         signal.signal(signal.SIGINT, self._sigterm)
-        log.info("proxlb-agent %s started on %s for %s %s, schedule every %ss",
-                 AGENT_VERSION, self.host, self.guest_type, self.ctid, schedule_seconds(self.cfg))
+        log.info("proxlb-agent %s started on %s for %s %s, schedule every %ss, autoscale check every %ss",
+                 AGENT_VERSION, self.host, self.guest_type, self.ctid, schedule_seconds(self.cfg),
+                 autoscale_interval(self.cfg) or "-")
         while not self.stop:
             self.tick()
             for _ in range(self.poll):

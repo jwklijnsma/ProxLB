@@ -336,7 +336,7 @@ Reload *Datacenter → ProxLB*. A connected setup looks like this:
 | **Automatic balancing** | `off` (dry-run only) until you switch it on, plus the next run time |
 | **Cluster** | `healthy` |
 | **Balance** | `balanced` or `imbalanced`, with the spread between nodes |
-| **LXC autoscale** *(only with `lxc_autoscale`)* | `on` or `dry-run`, the number of containers and the last change |
+| **LXC autoscale** *(only with `lxc_autoscale`)* | `on` or `dry-run`, the number of containers, how often it is checked (`lxc_autoscale.interval`) and the last change |
 
 Then press **Preview (dry-run)**. The status shows *command queued*, then
 *dry-run running*, and within about 10-30 seconds a new *Last run* time.
@@ -359,7 +359,10 @@ the tab shows an **LXC autoscale** table with one row per autoscaled container:
 The bars are blue below the lower threshold, green in between and red above
 the upper threshold; the dashed lines mark both thresholds of the container's
 tier. Sizes and usage are live (refreshed every 10 seconds); the list of
-containers, the limits and the changes come from the last ProxLB run.
+containers, the limits and the changes come from the last ProxLB run, or from
+the last quick autoscale check when `lxc_autoscale.interval` is set (for example
+`interval: 60` checks every minute, between the normal runs). The panel title
+shows the interval and when the last check ran, e.g. *checked every 1 min, last 20s ago*.
 
 ---
 
