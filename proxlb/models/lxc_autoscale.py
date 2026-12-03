@@ -154,8 +154,17 @@ class LxcAutoscale:
         nodes: dict[str, ProxLbData.Node],
         state: AutoscaleState,
         now: float,
+        cpu_down: Optional[dict[int, Optional[float]]] = None,
+        quiet: bool = False,
     ) -> list[ScaleAction]:
-        """Decide all scaling actions of this run. No side effects."""
+        """Decide all scaling actions of this run. No side effects.
+
+        `cpu_down` (live mode) holds a separate, longer CPU average per vmid
+        (fraction of the container's cores) used for scaling down; `None` as a
+        value means "not enough history yet": never scale that container down.
+        `quiet` skips the repeated "limit reached" messages (live mode checks
+        every few seconds).
+        """
         actions: list[ScaleAction] = []
         node_memory_added: dict[str, int] = {}
 
@@ -176,6 +185,11 @@ class LxcAutoscale:
             # ---- CPU ----
             cores = int(guest.cpu.total)
             cpu_percent = guest.cpu.used * 100  # RRD 'cpu' is relative to the container's cores
+            cpu_down_percent: Optional[float] = cpu_percent
+            if cpu_down is not None and guest.id in cpu_down:
+                down = cpu_down[guest.id]
+                cpu_down_percent = None if down is None else down * 100
+            cpu_low = cpu_down_percent is not None and cpu_down_percent < limits.cpu_lower_threshold
             target_cpu = (limits.cpu_upper_threshold + limits.cpu_lower_threshold) / 2
             host_cores = max(1, node.cpu.total - math.ceil(node.cpu.total * config.reserve_cpu_percent / 100))
             max_cores = min(limits.max_cores, host_cores)
@@ -193,18 +207,18 @@ class LxcAutoscale:
                     guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores,
                     new=limits.min_cores, usage_percent=round(cpu_percent, 1), tier=limits.tier,
                     reason=f"cores {cores} < min_cores {limits.min_cores}"))
-            elif cores > max_cores or (limits.scale_down and cpu_percent < limits.cpu_lower_threshold
-                                       and cores > limits.min_cores):
+            elif cores > max_cores or (limits.scale_down and cpu_low and cores > limits.min_cores):
                 # Right-size in one step: the fewest cores that bring the usage
                 # back to the middle of both thresholds, within min/max_cores.
-                cores_in_use = cores * cpu_percent / 100
+                usage = cpu_down_percent if cpu_down_percent is not None else cpu_percent
+                cores_in_use = cores * usage / 100
                 needed = math.ceil(cores_in_use * 100 / max(target_cpu, 1))
                 new_cores = min(max(needed, limits.min_cores, 1), max_cores)
                 if not limits.scale_down:
                     new_cores = max_cores  # only enforce the limit, never shrink below it
                 if new_cores < cores:
                     reason = (f"cores {cores} > max_cores {max_cores}" if cores > max_cores
-                              else f"cpu {cpu_percent:.1f}% < {limits.cpu_lower_threshold:g}%")
+                              else f"cpu {usage:.1f}% < {limits.cpu_lower_threshold:g}%")
                     actions.append(ScaleAction(
                         guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores,
                         new=new_cores, usage_percent=round(cpu_percent, 1), tier=limits.tier, reason=reason))
@@ -222,7 +236,7 @@ class LxcAutoscale:
                             guest=guest.name, vmid=guest.id, node=guest.node_current, resource="disk", old=size_gb,
                             new=new_gb, usage_percent=round(disk_percent, 1), tier=limits.tier,
                             reason=f"disk {disk_percent:.1f}% > {limits.disk_upper_threshold:g}%"))
-                    else:
+                    elif not quiet:
                         logger.warning(f"LXC autoscale: {guest.name} ({guest.id}) disk is {disk_percent:.1f}% full, "
                                        f"but max_disk {limits.max_disk} GB is reached.")
 
@@ -248,7 +262,7 @@ class LxcAutoscale:
                         guest=guest.name, vmid=guest.id, node=guest.node_current, resource="memory", old=memory_mb,
                         new=memory_mb + increment, usage_percent=round(memory_percent, 1), tier=limits.tier,
                         reason=f"memory {memory_percent:.1f}% > {limits.memory_upper_threshold:g}%"))
-                else:
+                elif not quiet:
                     logger.info(f"LXC autoscale: {guest.name} ({guest.id}) needs memory, but max_memory or the host "
                                 f"reservation is reached (memory {memory_percent:.1f}%).")
             elif limits.max_memory is not None and memory_mb > limits.max_memory:
@@ -354,7 +368,8 @@ class LxcAutoscale:
 
     @staticmethod
     def run(proxmox_api: ProxmoxApi, guests: dict[str, ProxLbData.Guest], nodes: dict[str, ProxLbData.Node],
-            proxlb_config: Config, dry_run: bool = False) -> list[ScaleAction]:
+            proxlb_config: Config, dry_run: bool = False,
+            cpu_down: Optional[dict[int, Optional[float]]] = None, quiet: bool = False) -> list[ScaleAction]:
         """
         Plan and apply the scaling of this run. Applied changes are written back
         into the guest objects, so the following balancing uses the new sizes.
@@ -367,7 +382,7 @@ class LxcAutoscale:
         prefix = "LXC autoscale (dry-run)" if dry_run else "LXC autoscale"
         state = LxcAutoscale.load_state(config.state_file)
         now = time.time()
-        actions = LxcAutoscale.plan(config, guests, nodes, state, now)
+        actions = LxcAutoscale.plan(config, guests, nodes, state, now, cpu_down, quiet)
         if not actions:
             logger.debug("LXC autoscale: no container needs scaling.")
 

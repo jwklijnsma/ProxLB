@@ -132,6 +132,10 @@
                 return gettext('checked with every run');
             }
             let every = as.i % 60 === 0 ? (as.i / 60) + ' min' : as.i + ' s';
+            if (as.live) {
+                // live loop in proxlb-agent: always running, notes only change on news
+                return gettext('live, checked every') + ' ' + every;
+            }
             return gettext('checked every') + ' ' + every +
                 (as.t ? ', ' + gettext('last') + ' ' + PLB.ago(as.t) : '');
         },

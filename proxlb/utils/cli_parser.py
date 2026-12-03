@@ -66,6 +66,12 @@ class CliParser:
             required=False
         )
         self.parser.add_argument(
+            "--live",
+            help="With -a: keep running and check every lxc_autoscale.interval seconds (one JSON line per check)",
+            action="store_true",
+            required=False
+        )
+        self.parser.add_argument(
             "-b", "--best-node",
             help="Returns the best next node",
             action="store_true",
