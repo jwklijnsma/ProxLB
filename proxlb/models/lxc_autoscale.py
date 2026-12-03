@@ -115,6 +115,37 @@ class LxcAutoscale:
     def _key(value: int | str) -> str:
         return str(value).strip()
 
+    HOLD_RESOURCES = {"cpu": "cpu", "ram": "ram", "memory": "ram", "mem": "ram", "disk": "disk"}
+    HOLD_DIRECTIONS = ("up", "down")
+
+    @staticmethod
+    def holds(config: Config.LxcAutoscale, guest: ProxLbData.Guest) -> set[str]:
+        """
+        Changes blocked by tags, as "<resource>_<direction>" (cpu/ram/disk, up/down):
+
+          <tag>_no_down / <tag>_no_up          never shrink / never grow (cpu, ram, disk)
+          <tag>_no_cpu / <tag>_no_ram          never change the cores / the memory
+          <tag>_no_disk                        never grow the disk
+          <tag>_no_cpu_down, <tag>_no_ram_up   one resource in one direction (any combination)
+
+        <tag> is `lxc_autoscale.tag` (default plb_autoscale). These tags never put
+        a container in scope by themselves.
+        """
+        prefix = f"{config.tag}_no_"
+        blocked: set[str] = set()
+        for tag in guest.tags:
+            if not tag.startswith(prefix):
+                continue
+            rest = tag[len(prefix):].split("_")
+            resource = LxcAutoscale.HOLD_RESOURCES.get(rest[0])
+            if rest[0] in LxcAutoscale.HOLD_DIRECTIONS and len(rest) == 1:
+                blocked |= {f"{res}_{rest[0]}" for res in ("cpu", "ram", "disk")}
+            elif resource and len(rest) == 1:
+                blocked |= {f"{resource}_up", f"{resource}_down"}
+            elif resource and len(rest) == 2 and rest[1] in LxcAutoscale.HOLD_DIRECTIONS:
+                blocked.add(f"{resource}_{rest[1]}")
+        return blocked
+
     @staticmethod
     def resolve_limits(config: Config.LxcAutoscale, guest: ProxLbData.Guest) -> Optional[Limits]:
         """Return the limits of a container, or None when it is not in scope."""
@@ -177,6 +208,7 @@ class LxcAutoscale:
             node = nodes.get(guest.node_current)
             if node is None:
                 continue
+            hold = LxcAutoscale.holds(config, guest)
             last = state.last_change.get(str(guest.id), 0.0)
             if now - last < config.cooldown:
                 logger.debug(f"LXC autoscale: {guest.name} ({guest.id}) is in cooldown.")
@@ -194,7 +226,7 @@ class LxcAutoscale:
             host_cores = max(1, node.cpu.total - math.ceil(node.cpu.total * config.reserve_cpu_percent / 100))
             max_cores = min(limits.max_cores, host_cores)
 
-            if cpu_percent > limits.cpu_upper_threshold and cores < max_cores:
+            if "cpu_up" not in hold and cpu_percent > limits.cpu_upper_threshold and cores < max_cores:
                 needed = math.ceil(cores * cpu_percent / max(target_cpu, 1)) - cores
                 step = min(max(needed, limits.core_min_increment), limits.core_max_increment)
                 new_cores = min(cores + step, max_cores)
@@ -202,12 +234,13 @@ class LxcAutoscale:
                     guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores, new=new_cores,
                     usage_percent=round(cpu_percent, 1), tier=limits.tier,
                     reason=f"cpu {cpu_percent:.1f}% > {limits.cpu_upper_threshold:g}%"))
-            elif cores < limits.min_cores and limits.min_cores <= max_cores:
+            elif "cpu_up" not in hold and cores < limits.min_cores and limits.min_cores <= max_cores:
                 actions.append(ScaleAction(
                     guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores,
                     new=limits.min_cores, usage_percent=round(cpu_percent, 1), tier=limits.tier,
                     reason=f"cores {cores} < min_cores {limits.min_cores}"))
-            elif cores > max_cores or (limits.scale_down and cpu_low and cores > limits.min_cores):
+            elif "cpu_down" not in hold and (cores > max_cores or (limits.scale_down and cpu_low
+                                                                   and cores > limits.min_cores)):
                 # Right-size in one step: the fewest cores that bring the usage
                 # back to the middle of both thresholds, within min/max_cores.
                 usage = cpu_down_percent if cpu_down_percent is not None else cpu_percent
@@ -224,7 +257,7 @@ class LxcAutoscale:
                         new=new_cores, usage_percent=round(cpu_percent, 1), tier=limits.tier, reason=reason))
 
             # ---- Disk (rootfs, grow only) ----
-            if limits.scale_disk and guest.disk.total > 0:
+            if limits.scale_disk and "disk_up" not in hold and guest.disk.total > 0:
                 size_gb = math.ceil(guest.disk.total / GB)
                 used_gb = guest.disk.used / GB
                 disk_percent = guest.disk.used / guest.disk.total * 100
@@ -249,6 +282,8 @@ class LxcAutoscale:
             target_memory = (limits.memory_upper_threshold + limits.memory_lower_threshold) / 2
 
             if memory_percent > limits.memory_upper_threshold:
+                if "ram_up" in hold:
+                    continue
                 wanted = math.ceil(used_mb * 100 / max(target_memory, 1)) - memory_mb
                 increment = max(wanted, limits.memory_min_increment)
                 ceiling = limits.max_memory if limits.max_memory is not None else memory_mb + increment
@@ -265,6 +300,8 @@ class LxcAutoscale:
                 elif not quiet:
                     logger.info(f"LXC autoscale: {guest.name} ({guest.id}) needs memory, but max_memory or the host "
                                 f"reservation is reached (memory {memory_percent:.1f}%).")
+            elif "ram_down" in hold:
+                continue
             elif limits.max_memory is not None and memory_mb > limits.max_memory:
                 actions.append(ScaleAction(
                     guest=guest.name, vmid=guest.id, node=guest.node_current, resource="memory", old=memory_mb,
@@ -321,6 +358,7 @@ class LxcAutoscale:
                 "max_disk": limits.max_disk,
                 "cpu_thresholds": [limits.cpu_lower_threshold, limits.cpu_upper_threshold],
                 "memory_thresholds": [limits.memory_lower_threshold, limits.memory_upper_threshold],
+                "holds": sorted(LxcAutoscale.holds(config, guest)),
             })
         report["actions"] = [action.model_dump() for action in actions]
         return report
