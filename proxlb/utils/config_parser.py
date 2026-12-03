@@ -267,9 +267,13 @@ class Config(BaseModel):
         # Free space kept on the storage of a container's rootfs when growing it.
         reserve_disk_percent: float = Field(default=10, ge=0, le=90)
         cooldown: int = Field(default=600, ge=0)
-        # Seconds between quick autoscale-only checks by proxlb-agent (0 = only
-        # with the normal balancing runs). Values below 60 are raised to 60.
+        # Seconds between live autoscale checks by proxlb-agent (0 = only with
+        # the normal balancing runs). 1 = every second.
         interval: int = Field(default=0, ge=0)
+        # Live mode: scale up on the CPU average of the last `cpu_window` seconds,
+        # scale down only on the average of the last `cpu_window_down` seconds.
+        cpu_window: int = Field(default=60, ge=1)
+        cpu_window_down: int = Field(default=3600, ge=1)
         state_file: str = "/var/lib/proxlb/lxc_autoscale.json"
 
     class PowerManagement(BaseModel):

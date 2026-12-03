@@ -117,7 +117,9 @@ service:
 #   defaults: {max_cores: 4, min_memory: 512, scale_disk: True, max_disk: 32}   # disk in GB, grow only
 #   tiers:
 #     databases: {lxc_containers: [110], min_cores: 2, max_cores: 8, min_memory: 4096}
-#   interval: 60                    # proxlb-agent: autoscale-only check every 60 s (0 = with the runs)
+#   interval: 1                     # proxlb-agent: live check every second (0 = with the runs)
+#   cpu_window: 60                  # live: scale up on the CPU average of the last 60 s
+#   cpu_window_down: 3600           # live: scale down on the CPU average of the last hour
 
 # Optional, experimental: power management (standby of nodes on low load, Wake-on-LAN on high load)
 # See docs/03_configuration.md "Power Management (experimental)".

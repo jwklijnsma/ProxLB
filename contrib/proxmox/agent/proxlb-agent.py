@@ -23,10 +23,12 @@ How it works
 * ProxLB on another machine: the status lives in a small "anchor" VM
   (no disks, never started) with the tag ``proxlb`` - set ``guest_type: qemu``
   and ``vmid`` (see contrib/proxmox/proxlb-external.sh).
-* LXC autoscale: with ``lxc_autoscale.interval`` (seconds) the agent also runs a
-  quick autoscale-only check (``python -m proxlb -a -j``) on that interval,
-  between the normal runs. It follows ``lxc_autoscale.dry_run`` only (not the
-  balancing dry-run) and is a dry-run while the cluster is degraded.
+* LXC autoscale: with ``lxc_autoscale.interval`` (seconds, down to 1) the agent
+  keeps ``python -m proxlb -a --live -j`` running, which checks the containers
+  on that interval (one /cluster/resources call per check) and prints one JSON
+  line per check. The agent restarts it when it stops or the config changes.
+  It follows ``lxc_autoscale.dry_run`` only (not the balancing dry-run) and is a
+  dry-run while the cluster is degraded. The normal runs then skip autoscale.
 * Local triggers also work: ``touch /var/lib/proxlb/trigger-dryrun`` or
   ``/var/lib/proxlb/trigger-run`` (see ``proxlb-ctl``).
 """
@@ -41,6 +43,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -51,7 +54,7 @@ import yaml
 
 Json = dict[str, Any]
 
-AGENT_VERSION = "1.4.0"
+AGENT_VERSION = "1.5.0"
 STATUS_MARKER = "<!--proxlb-status:"
 TAG_CMD_DRYRUN = "proxlb-cmd-dryrun"
 TAG_CMD_RUN = "proxlb-cmd-run"
@@ -105,7 +108,9 @@ def schedule_seconds(cfg: Json) -> int:
     return max(seconds, 300)
 
 
-MIN_AUTOSCALE_INTERVAL = 60
+MIN_AUTOSCALE_INTERVAL = 1
+LIVE_RESTART_DELAY = 10
+LIVE_PUBLISH_SECONDS = 5  # notes are rewritten at most this often (pmxcfs), not every check
 
 
 def autoscale_interval(cfg: Json) -> int:
@@ -120,9 +125,14 @@ def autoscale_interval(cfg: Json) -> int:
     return max(interval, MIN_AUTOSCALE_INTERVAL) if interval > 0 else 0
 
 
-def oneshot_config(cfg: Json) -> Json:
-    """Return a copy of the ProxLB config suitable for a single run."""
+def oneshot_config(cfg: Json, live_autoscale: bool = False) -> Json:
+    """Return a copy of the ProxLB config suitable for a single run.
+
+    With ``live_autoscale`` the live loop does the autoscaling, so the run skips it.
+    """
     out = cast(Json, json.loads(json.dumps(cfg)))
+    if live_autoscale and isinstance(out.get("lxc_autoscale"), dict):
+        out["lxc_autoscale"]["enable"] = False
     service = out.setdefault("service", {})
     service["daemon"] = False
     service["enable_ha"] = False
@@ -264,6 +274,9 @@ def autoscale_line(autoscale: Optional[Json]) -> str:
     if not autoscale or not autoscale.get("on"):
         return "off"
     mode = "dry-run" if autoscale.get("dry") else "on"
+    if autoscale.get("live"):
+        # no timestamp: the notes are only rewritten when something changes
+        return f"{mode}, live, {autoscale.get('n', 0)} container(s), checked every {autoscale.get('i', 1)} s"
     every = f"checked every {autoscale['i']} s" if autoscale.get("i") else "checked with every run"
     return f"{mode}, {autoscale.get('n', 0)} container(s), {every}, last check {fmt_time(autoscale.get('t'))}"
 
@@ -406,6 +419,59 @@ class Pve:
 # --------------------------------------------------------------------------
 # Agent
 # --------------------------------------------------------------------------
+class LiveAutoscale:
+    """Keeps ``proxlb -a --live`` running and collects its latest report."""
+
+    def __init__(self, cmd: list[str], env: dict[str, str], cfg_path: str) -> None:
+        self.cmd = cmd
+        self.cfg_path = cfg_path
+        self.lock = threading.Lock()
+        self.latest: Optional[Json] = None
+        self.applied = False
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     env=env, bufsize=1)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self) -> None:
+        assert self.proc.stdout is not None
+        for line in self.proc.stdout:
+            line = line.rstrip("\n")
+            if line.startswith('{"autoscale"'):
+                try:
+                    data = json.loads(line)
+                except ValueError:
+                    continue
+                applied = any(a.get("applied") for a in (data.get("autoscale") or {}).get("actions") or [])
+                with self.lock:
+                    self.latest = data
+                    self.applied = self.applied or applied
+            elif line and ("LXC autoscale" in line or " - ERROR - " in line or " - CRITICAL - " in line):
+                print(line, flush=True)  # into the journal of proxlb-agent
+
+    def take(self) -> tuple[Optional[Json], bool]:
+        """Latest report since the last call (or None) and whether anything was applied."""
+        with self.lock:
+            data, applied = self.latest, self.applied
+            self.latest, self.applied = None, False
+        return data, applied
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def stop(self) -> None:
+        if self.alive():
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        try:
+            os.unlink(self.cfg_path)
+        except OSError:
+            pass
+
+
 class Agent:
     def __init__(self, agent_cfg: Json) -> None:
         # vmid of the guest that carries the status: the ProxLB container
@@ -433,7 +499,9 @@ class Agent:
         self.api_cfg: Json = dict(self.cfg.get("proxmox_api") or {})
         self.status: Json = self.load_last_status()
         self.next_run = now_ts() + schedule_seconds(self.cfg)
-        self.next_autoscale = now_ts() + autoscale_interval(self.cfg)
+        self.live: Optional[LiveAutoscale] = None
+        self.live_key: Optional[str] = None
+        self.live_retry = 0
         self.last_publish = 0
         self.published_text = ""
         self.stop = False
@@ -500,11 +568,14 @@ class Agent:
         if data is not None:
             (self.state_dir / "last-run.json").write_text(json.dumps(data, indent=2))
 
+        live_status = self.status.get("as") if self.live is not None else None
         history = (self.status.get("as") or {}).get("h") or []
         self.status = build_status(data, log_lines, dry_run=dry_run, trigger=trigger,
                                    started=started, finished=now_ts(), rc=rc, cfg=self.cfg,
                                    autoscale_history=history)
-        if self.status.get("as"):
+        if live_status:
+            self.status["as"] = live_status  # the live loop owns the autoscale status
+        elif self.status.get("as"):
             self.status["as"]["t"] = self.status["finished"]
             self.status["as"]["i"] = autoscale_interval(self.cfg)
         self.status["paused"] = self.paused
@@ -516,12 +587,9 @@ class Agent:
         fd, tmp_cfg = tempfile.mkstemp(prefix="proxlb-oneshot-", suffix=".yaml")
         try:
             with os.fdopen(fd, "w") as fh:
-                yaml.safe_dump(oneshot_config(self.cfg), fh)
+                yaml.safe_dump(oneshot_config(self.cfg, live_autoscale=self.live is not None), fh)
             cmd = [self.python, "-m", "proxlb", "-c", tmp_cfg, "-j", *extra_args]
-            env = dict(os.environ)
-            if self.tls_relax_dir:
-                env["PYTHONPATH"] = os.pathsep.join(
-                    p for p in (self.tls_relax_dir, env.get("PYTHONPATH")) if p)
+            env = self.env()
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, env=env,
                                       timeout=timeout, check=False)
@@ -532,34 +600,68 @@ class Agent:
         finally:
             os.unlink(tmp_cfg)
 
-    def run_autoscale(self) -> bool:
-        """Quick autoscale-only check. Returns True when the status changed."""
-        self.cfg = self.load_cfg()
+    def live_args(self) -> tuple[list[str], str]:
+        fd, tmp_cfg = tempfile.mkstemp(prefix="proxlb-live-", suffix=".yaml")
+        with os.fdopen(fd, "w") as fh:
+            yaml.safe_dump(oneshot_config(self.cfg), fh)
+        return [self.python, "-m", "proxlb", "-c", tmp_cfg, "-j", "-a", "--live"] + (["-d"] if self.paused else []), tmp_cfg
+
+    def env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if self.tls_relax_dir:
+            env["PYTHONPATH"] = os.pathsep.join(p for p in (self.tls_relax_dir, env.get("PYTHONPATH")) if p)
+        return env
+
+    def stop_live(self) -> None:
+        if self.live is not None:
+            self.live.stop()
+            self.live = None
+            self.live_key = None
+
+    def ensure_live(self) -> None:
+        """Start, restart or stop the live autoscale loop to match the config."""
         interval = autoscale_interval(self.cfg)
         if not interval:
+            if self.live is not None:
+                log.info("live LXC autoscale stopped (lxc_autoscale.interval is 0 or autoscale is off)")
+            self.stop_live()
+            return
+        key = json.dumps([self.cfg, bool(self.paused)], sort_keys=True, default=str)
+        if self.live is not None and self.live.alive() and key == self.live_key:
+            return
+        if self.live is not None:
+            if not self.live.alive():
+                log.warning("live LXC autoscale stopped unexpectedly (exit code %s)", self.live.proc.returncode)
+                self.live_retry = now_ts() + LIVE_RESTART_DELAY
+            self.stop_live()
+        if now_ts() < self.live_retry:
+            return
+        cmd, tmp_cfg = self.live_args()
+        self.live = LiveAutoscale(cmd, self.env(), tmp_cfg)
+        self.live_key = key
+        log.info("live LXC autoscale started: check every %ss%s", interval,
+                 " (dry-run, cluster degraded)" if self.paused else "")
+
+    def collect_live(self) -> bool:
+        """Put the latest live report into the status. Returns True when changes were applied."""
+        if self.live is None:
             return False
-        # Never resize while HA recovers guests or a node is offline.
-        stdout, stderr, rc = self.exec_proxlb(["-a"] + (["-d"] if self.paused else []),
-                                              max(interval * 5, 300))
-        data, log_lines = extract_json(stdout)
-        for line in log_lines:
-            if "LXC autoscale" in line or " - ERROR - " in line or " - CRITICAL - " in line:
-                print(line, flush=True)
+        data, applied = self.live.take()
         if data is None:
-            log.error("autoscale check failed (exit code %s): %s", rc,
-                      (stderr.strip().splitlines() or ["no output"])[-1])
             return False
-        finished = now_ts()
+        checked = int(data.get("t") or now_ts())
         history = (self.status.get("as") or {}).get("h") or []
-        autoscale = build_autoscale(data, finished, history)
+        autoscale = build_autoscale(data, checked, history)
         if autoscale is None:
             self.status.pop("as", None)
         else:
-            autoscale["t"] = finished
-            autoscale["i"] = interval
+            autoscale["t"] = checked
+            autoscale["i"] = autoscale_interval(self.cfg)
+            autoscale["live"] = 1
             self.status["as"] = autoscale
-        self.save_status()
-        return True
+        if applied:
+            self.save_status()
+        return applied
 
     # -- main loop ------------------------------------------------------------
     def take_local_trigger(self) -> Optional[str]:
@@ -633,12 +735,10 @@ class Agent:
         elif now_ts() >= self.next_run:
             self.run_proxlb(not auto, "schedule", node, auto)
             self.next_run = now_ts() + schedule_seconds(self.cfg)
-        elif autoscale_interval(self.cfg) and now_ts() >= self.next_autoscale:
-            ran = self.run_autoscale()
         else:
             ran = False
-        if ran or not autoscale_interval(self.cfg):
-            self.next_autoscale = now_ts() + autoscale_interval(self.cfg)
+        self.ensure_live()
+        ran = self.collect_live() or ran
         self.startup_run_done = True
         self.publish(node, auto, force=ran)
 
@@ -648,12 +748,21 @@ class Agent:
         log.info("proxlb-agent %s started on %s for %s %s, schedule every %ss, autoscale check every %ss",
                  AGENT_VERSION, self.host, self.guest_type, self.ctid, schedule_seconds(self.cfg),
                  autoscale_interval(self.cfg) or "-")
-        while not self.stop:
-            self.tick()
-            for _ in range(self.poll):
-                if self.stop:
-                    break
-                time.sleep(1)
+        try:
+            while not self.stop:
+                self.tick()
+                for _ in range(self.live_poll()):
+                    if self.stop:
+                        break
+                    time.sleep(1)
+        finally:
+            self.stop_live()
+
+    def live_poll(self) -> int:
+        """Seconds until the next tick: shorter while the live loop runs, so the GUI stays fresh."""
+        if self.live is None:
+            return self.poll
+        return max(1, min(self.poll, LIVE_PUBLISH_SECONDS))
 
     def _sigterm(self, *_: Any) -> None:
         self.stop = True
