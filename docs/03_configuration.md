@@ -539,6 +539,19 @@ Differences to proxmox-lxc-autoscale: ProxLB only uses the Proxmox API (no SSH, 
 * or the container has the tag `plb_autoscale` (defaults) or `plb_autoscale_<tier>` (that tier).
 `ignore_lxc` always wins. ProxLB's own `plb_ignore` tag does not stop autoscaling (only migrations).
 
+**Hold tags (block one direction or one resource):** tag a container to keep autoscale from making certain changes. These tags only limit an autoscaled container; they never put one in scope.
+
+| Tag | Blocks |
+|---|---|
+| `plb_autoscale_no_down` | every scale-down: cores, memory (also bringing it down to `max_cores` / `max_memory`) |
+| `plb_autoscale_no_up` | every scale-up: cores, memory, disk (also raising it to `min_cores`) |
+| `plb_autoscale_no_cpu` / `plb_autoscale_no_ram` | any change of the cores / the memory |
+| `plb_autoscale_no_cpu_down`, `plb_autoscale_no_cpu_up` | the cores in one direction |
+| `plb_autoscale_no_ram_down`, `plb_autoscale_no_ram_up` | the memory in one direction (`memory` and `mem` work for `ram` too) |
+| `plb_autoscale_no_disk` | growing the root disk |
+
+Tags combine, e.g. `plb_autoscale;plb_autoscale_no_cpu_down;plb_autoscale_no_ram_down` keeps a container from ever shrinking but lets it grow. With another `tag` setting the prefix changes accordingly (`<tag>_no_down`, ...). The GUI shows them next to the container name, e.g. *hold CPU ↓ RAM ↓*.
+
 **Rules per container and run:**
 | Situation | Action |
 |---|---|

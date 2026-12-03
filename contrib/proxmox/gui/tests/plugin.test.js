@@ -227,7 +227,7 @@ test('LXC autoscale format 2: tier limits table and check interval', () => {
     const as = {
         on: 1, f: 2, dry: 0, n: 2, i: 60, t: now() - 20,
         T: { default: [1, 4, 512, null, [20, 80], [20, 80]], big: [1, 12, 512, null, [20, 80], [20, 80]] },
-        c: [[101, 'web1', 'default', 1, 91, 1024, 92], [166, 'gh-runner', 'big', 12, 3, 20480, 10]],
+        c: [[101, 'web1', 'default', 1, 91, 1024, 92], [166, 'gh-runner', 'big', 12, 3, 20480, 10, 'c-,r-']],
         p: [], h: [],
     };
     const me = makeView(classes, { status: statusJson({ as: as }) });
@@ -245,6 +245,12 @@ test('LXC autoscale format 2: tier limits table and check interval', () => {
     assert.strictEqual(rows[1].maxCores, 12);
     assert.strictEqual(rows[1].node, 'pve2');       // node from the live cluster resources
     assert.strictEqual(rows[1].cpu, 25);
+    assert.strictEqual(rows[0].holds, '');
+    assert.strictEqual(rows[1].holds, 'c-,r-');
+    const PLBh = loadPlugin().ctx.PVE.ProxLB;
+    assert.match(text(PLBh.holdBadges('c-,r-')), /hold CPU \u2193 RAM \u2193/);
+    assert.match(text(PLBh.holdBadges('c+,d+')), /hold CPU \u2191 disk \u2191/);
+    assert.strictEqual(PLBh.holdBadges(''), '');
     assert.match(me.scaleTitle, /active - checked every 1 min, last 2\ds ago - 2 container\(s\)/);
     assert.match(text(me.summary.html), /LXC autoscale: on 2 container\(s\) .* checked every 1 min/);
     const PLB = loadPlugin().ctx.PVE.ProxLB;
