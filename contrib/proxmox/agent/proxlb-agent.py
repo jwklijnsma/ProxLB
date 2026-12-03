@@ -173,13 +173,22 @@ def cluster_degraded(resources: list[Json], ignore_nodes: list[str]) -> Optional
     return "; ".join(reasons) or None
 
 
+HOLD_CODES = {"cpu_up": "c+", "cpu_down": "c-", "ram_up": "r+", "ram_down": "r-", "disk_up": "d+"}
+
+
+def compact_holds(holds: list[str]) -> str:
+    """Hold tags of a container for the GUI: "c-,r-" = no CPU / RAM scale-down."""
+    return ",".join(HOLD_CODES[h] for h in HOLD_CODES if h in holds)
+
+
 def build_autoscale(data: Optional[Json], finished: int, history: Optional[list[Any]] = None) -> Optional[Json]:
     """Compact LXC autoscale block for the GUI (see proxlb-gui.js).
 
     f: format version (2)
     T: limits per tier {tier: [min_cores, max_cores, min_memory, max_memory,
        [cpu_lo, cpu_hi], [mem_lo, mem_hi]]}
-    c: containers [vmid, name, tier, cores, cpu%, memory_mb, memory%]
+    c: containers [vmid, name, tier, cores, cpu%, memory_mb, memory%(, holds)]
+       holds: tags that block changes, e.g. "c-,r-" (c/r/d = cpu/ram/disk, +/- = up/down)
        (the GUI takes node and live usage from the cluster resources)
     p: planned/performed actions of the last run [vmid, name, resource, old, new, applied, reason]
     h: applied actions over the last runs [ts, vmid, name, resource, old, new]
@@ -195,8 +204,12 @@ def build_autoscale(data: Optional[Json], finished: int, history: Optional[list[
         tier = str(c.get("tier") or "default")
         tiers.setdefault(tier, [c.get("min_cores"), c.get("max_cores"), c.get("min_memory"),
                                 c.get("max_memory"), c.get("cpu_thresholds"), c.get("memory_thresholds")])
-        cts.append([c.get("vmid"), c.get("name"), tier, c.get("cores"), c.get("cpu_percent"),
-                    c.get("memory_mb"), c.get("memory_percent")])
+        row = [c.get("vmid"), c.get("name"), tier, c.get("cores"), c.get("cpu_percent"),
+               c.get("memory_mb"), c.get("memory_percent")]
+        holds = compact_holds(c.get("holds") or [])
+        if holds:
+            row.append(holds)
+        cts.append(row)
     planned = [[a.get("vmid"), a.get("guest"), a.get("resource"), a.get("old"), a.get("new"),
                 1 if a.get("applied") else 0, a.get("reason")]
                for a in report.get("actions") or []]

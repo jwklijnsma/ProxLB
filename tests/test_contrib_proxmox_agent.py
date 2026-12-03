@@ -183,6 +183,19 @@ class TestAutoscaleStatus(unittest.TestCase):
         text = agent.render_description(st)
         self.assertLessEqual(len(text.encode("utf-8")), agent.DESCRIPTION_LIMIT)
 
+    def test_holds_are_compact(self) -> None:
+        self.assertEqual(agent.compact_holds(["ram_down", "cpu_down", "disk_up"]), "c-,r-,d+")
+        self.assertEqual(agent.compact_holds([]), "")
+        data = json.loads(json.dumps(AUTOSCALE_DATA))
+        data["autoscale"]["containers"][0]["holds"] = ["cpu_down", "ram_down"]
+        block = agent.build_autoscale(data, 2)
+        assert block is not None
+        self.assertEqual(block["c"][0][7], "c-,r-")
+        data["autoscale"]["containers"][0]["holds"] = []
+        block = agent.build_autoscale(data, 2)
+        assert block is not None
+        self.assertEqual(len(block["c"][0]), 7)  # no holds: no extra column
+
     def test_66_containers_fit_without_trimming(self) -> None:
         data = json.loads(json.dumps(AUTOSCALE_DATA))
         base = data["autoscale"]["containers"][0]
