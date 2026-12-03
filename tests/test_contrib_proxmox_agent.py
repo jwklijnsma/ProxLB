@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -195,7 +196,8 @@ class TestAutoscaleStatus(unittest.TestCase):
         self.assertEqual(agent.autoscale_interval({}), 0)
         self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": True}}), 0)
         self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": True, "interval": 60}}), 60)
-        self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": True, "interval": 5}}), 60)
+        self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": True, "interval": 5}}), 5)
+        self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": True, "interval": 1}}), 1)
         self.assertEqual(agent.autoscale_interval({"lxc_autoscale": {"enable": False, "interval": 60}}), 0)
 
     def test_notes_show_autoscale_line(self) -> None:
@@ -379,45 +381,92 @@ class TestAgentLoop(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.make_agent(tmp, [], {"guest_type": "vm"})
 
-    def make_autoscale_agent(self, tmp: str, tags: list[str]) -> Any:
+    def make_autoscale_agent(self, tmp: str, tags: list[str], interval: int = 1) -> Any:
         a = self.make_agent(tmp, tags)
-        cfg = dict(CFG, lxc_autoscale={"enable": True, "dry_run": False, "interval": 60})
+        cfg = dict(CFG, lxc_autoscale={"enable": True, "dry_run": False, "interval": interval})
         (Path(tmp) / "proxlb.yaml").write_text(json.dumps(cfg))
-        (Path(tmp) / "out.json").write_text(json.dumps({"autoscale": AUTOSCALE_DATA["autoscale"]}, indent=4))
+        line = json.dumps({"autoscale": AUTOSCALE_DATA["autoscale"], "t": 1234}, separators=(",", ":"))
+        (Path(tmp) / "out.json").write_text(line + "\n")
         fake = Path(tmp) / "fake_python"
-        fake.write_text("#!/bin/sh\n" f"echo \"$@\" > {Path(tmp) / 'args'}\n" f"cat {Path(tmp) / 'out.json'}\n")
+        fake.write_text("#!/bin/sh\n"
+                        f"echo \"$@\" > {Path(tmp) / 'args'}\n"
+                        "echo '2026-01-01 - ProxLB - INFO - LXC autoscale: web1 (101) cores 1 -> 2'\n"
+                        f"cat {Path(tmp) / 'out.json'}\n"
+                        "exec sleep 30\n")
         a.startup_run_done = True
-        a.next_autoscale = 0
         return a
 
-    def test_autoscale_check_runs_between_runs(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            a = self.make_autoscale_agent(tmp, ["proxlb"])
-            a.status["trigger"] = "schedule"
-            a.tick()
-            args = (Path(tmp) / "args").read_text().split()
-            self.assertIn("-a", args)
-            self.assertNotIn("-d", args)  # follows lxc_autoscale.dry_run, not the balancing dry-run
-            self.assertEqual(a.status["as"]["i"], 60)
-            self.assertEqual(a.status["as"]["p"][0][2], "cores")
-            self.assertEqual(a.status["trigger"], "schedule")  # the last balancing run is kept
-            self.assertGreater(a.next_autoscale, 0)
-            a.pve.set_description.assert_called()
+    @staticmethod
+    def wait_for_report(a: Any) -> None:
+        for _ in range(100):
+            with a.live.lock:
+                if a.live.latest is not None:
+                    return
+            time.sleep(0.05)
 
-    def test_autoscale_check_is_dry_run_when_degraded(self) -> None:
+    def test_live_autoscale_runs_and_reports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             a = self.make_autoscale_agent(tmp, ["proxlb"])
-            a.pve.cluster_state.return_value = (
-                "pve1", ["proxlb"], HEALTHY + [{"type": "node", "node": "pve3", "status": "offline"}])
-            a.tick()
-            self.assertIn("-d", (Path(tmp) / "args").read_text().split())
+            try:
+                a.status["trigger"] = "schedule"
+                a.tick()
+                self.assertIsNotNone(a.live)
+                pid = a.live.proc.pid
+                self.wait_for_report(a)
+                a.tick()
+                args = (Path(tmp) / "args").read_text().split()
+                self.assertIn("-a", args)
+                self.assertIn("--live", args)
+                self.assertNotIn("-d", args)  # follows lxc_autoscale.dry_run, not the balancing dry-run
+                self.assertEqual(a.status["as"]["i"], 1)
+                self.assertEqual(a.status["as"]["live"], 1)
+                self.assertEqual(a.status["as"]["t"], 1234)
+                self.assertEqual(a.status["as"]["p"][0][2], "cores")
+                self.assertEqual(a.status["trigger"], "schedule")  # the last balancing run is kept
+                self.assertEqual(a.live.proc.pid, pid)  # not restarted while nothing changed
+                self.assertEqual(a.live_poll(), agent.LIVE_PUBLISH_SECONDS)
+                a.pve.set_description.assert_called()
+                self.assertIn("live, 1 container(s), checked every 1 s", a.pve.set_description.call_args[0][2])
+            finally:
+                a.stop_live()
 
-    def test_autoscale_check_not_due(self) -> None:
+    def test_live_autoscale_is_dry_run_when_degraded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             a = self.make_autoscale_agent(tmp, ["proxlb"])
-            a.next_autoscale = agent.now_ts() + 60
-            a.tick()
-            self.assertFalse((Path(tmp) / "args").exists())
+            try:
+                a.pve.cluster_state.return_value = (
+                    "pve1", ["proxlb"], HEALTHY + [{"type": "node", "node": "pve3", "status": "offline"}])
+                a.tick()
+                self.wait_for_report(a)
+                self.assertIn("-d", (Path(tmp) / "args").read_text().split())
+            finally:
+                a.stop_live()
+
+    def test_live_autoscale_restarts_on_config_change_and_stops_when_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.make_autoscale_agent(tmp, ["proxlb"])
+            try:
+                a.tick()
+                first = a.live.proc
+                cfg = dict(CFG, lxc_autoscale={"enable": True, "dry_run": False, "interval": 5})
+                (Path(tmp) / "proxlb.yaml").write_text(json.dumps(cfg))
+                a.tick()
+                self.assertIsNotNone(first.poll())  # old loop stopped
+                self.assertIsNot(a.live.proc, first)
+                cfg = dict(CFG, lxc_autoscale={"enable": True, "interval": 0})
+                (Path(tmp) / "proxlb.yaml").write_text(json.dumps(cfg))
+                a.tick()
+                self.assertIsNone(a.live)
+                self.assertEqual(a.live_poll(), a.poll)
+            finally:
+                a.stop_live()
+
+    def test_full_run_skips_autoscale_while_live(self) -> None:
+        autoscale: dict[str, Any] = {"enable": True, "interval": 1}
+        cfg: dict[str, Any] = dict(CFG, lxc_autoscale=autoscale)
+        self.assertFalse(agent.oneshot_config(cfg, live_autoscale=True)["lxc_autoscale"]["enable"])
+        self.assertTrue(agent.oneshot_config(cfg)["lxc_autoscale"]["enable"])
+        self.assertTrue(autoscale["enable"])  # original untouched
 
     def test_idle_tick_does_not_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

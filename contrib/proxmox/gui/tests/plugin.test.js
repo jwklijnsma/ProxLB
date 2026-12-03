@@ -250,6 +250,7 @@ test('LXC autoscale format 2: tier limits table and check interval', () => {
     const PLB = loadPlugin().ctx.PVE.ProxLB;
     assert.strictEqual(PLB.autoscaleCheck({ i: 90 }), 'checked every 90 s');
     assert.strictEqual(PLB.autoscaleCheck({}), 'checked with every run');
+    assert.strictEqual(PLB.autoscaleCheck({ i: 1, live: 1, t: now() }), 'live, checked every 1 s');
 });
 
 test('plugin never refreshes grid views itself (blank-tab bug)', () => {
