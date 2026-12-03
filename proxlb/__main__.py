@@ -38,6 +38,7 @@ from proxlb.models.balancing import Balancing
 from proxlb.models.pools import Pools
 from proxlb.models.power_management import PowerManagement
 from proxlb.models.lxc_autoscale import LxcAutoscale
+from proxlb.models.lxc_autoscale_live import LiveAutoscale
 from proxlb.models.ha_rules import HaRules
 from proxlb.models.ha_status import HaStatus
 from proxlb.utils.helper import Helper, NodeUnavailableError
@@ -75,6 +76,15 @@ proxmox_api = ProxmoxApi(proxlb_config)
 # Overwrite password after creating the API object
 proxlb_config.proxmox_api.password = "********"
 proxlb_config.proxmox_api.token_secret = "********"
+
+# Live LXC autoscale (proxlb-agent keeps this running): only the autoscaling,
+# checked every lxc_autoscale.interval seconds, one JSON line per check.
+if cli_args.autoscale_only and cli_args.live:
+    if not proxlb_config.lxc_autoscale.enable:
+        logger.critical("LXC autoscale (live): lxc_autoscale.enable is not set.")
+        sys.exit(1)
+    LiveAutoscale(proxmox_api, proxlb_config, cli_args.dry_run).loop(proxlb_config.lxc_autoscale.interval or 1)
+    sys.exit(0)
 
 
 def reinstall_sigint() -> None:

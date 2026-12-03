@@ -360,9 +360,9 @@ The bars are blue below the lower threshold, green in between and red above
 the upper threshold; the dashed lines mark both thresholds of the container's
 tier. Sizes and usage are live (refreshed every 10 seconds); the list of
 containers, the limits and the changes come from the last ProxLB run, or from
-the last quick autoscale check when `lxc_autoscale.interval` is set (for example
-`interval: 60` checks every minute, between the normal runs). The panel title
-shows the interval and when the last check ran, e.g. *checked every 1 min, last 20s ago*.
+the live autoscale loop when `lxc_autoscale.interval` is set (for example
+`interval: 1` checks every second). The panel title then shows *live, checked
+every 1 s*; the agent updates the status when something changes.
 
 ---
 
