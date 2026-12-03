@@ -352,6 +352,7 @@ the tab shows an **LXC autoscale** table with one row per autoscaled container:
 
 | Column | Shows |
 |---|---|
+| **Name** | the container, its tier (if not *default*) and its hold tags, e.g. *hold CPU ↓ RAM ↓* for `plb_autoscale_no_down` |
 | **Cores / max · CPU** | current cores, the tier's `max_cores`, and the live CPU usage (of its cores) |
 | **Memory / max · used** | current memory, `max_memory` (*host* = no limit), and the live memory usage |
 | **Last change** | ✔ the last applied change with its age, *planned* (dry-run) or *failed*, or *no change needed* |

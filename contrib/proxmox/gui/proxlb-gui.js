@@ -120,10 +120,23 @@
             if (!as || as.f !== 2) {
                 return row;
             }
-            // format 2: [vmid, name, tier, cores, cpu%, memory_mb, memory%], limits in as.T
+            // format 2: [vmid, name, tier, cores, cpu%, memory_mb, memory%(, holds)], limits in as.T
             let lim = (as.T || {})[row[2]] || [];
             return [row[0], row[1], '', row[2], row[3], lim[0], lim[1], row[4], row[5],
-                lim[2], lim[3], row[6], lim[4], lim[5]];
+                lim[2], lim[3], row[6], lim[4], lim[5], row[7] || ''];
+        },
+
+        // Hold tags ("c-,r-") as badges: "CPU ↓ RAM ↓" = never scaled down
+        holdBadges: function(holds) {
+            if (!holds) {
+                return '';
+            }
+            let names = { c: 'CPU', r: 'RAM', d: 'disk' };
+            let text = String(holds).split(',').map((h) => {
+                let name = names[h.charAt(0)];
+                return name ? name + ' ' + (h.charAt(1) === '+' ? '\u2191' : '\u2193') : '';
+            }).filter((t) => t).join(' ');
+            return text ? ' ' + PLB.badge(gettext('hold') + ' ' + text, '#777') : '';
         },
 
         // "checked every 1 min, last 20s ago" for the autoscale panel
@@ -296,7 +309,8 @@
                         { header: 'ID', dataIndex: 'vmid', width: 70 },
                         { header: gettext('Name'), dataIndex: 'name', flex: 1, minWidth: 120,
                             renderer: (v, md, rec) => Ext.htmlEncode(v) +
-                                (rec.data.tier && rec.data.tier !== 'default' ? ' ' + PLB.badge(rec.data.tier, '#5bc0de') : '') },
+                                (rec.data.tier && rec.data.tier !== 'default' ? ' ' + PLB.badge(rec.data.tier, '#5bc0de') : '') +
+                                PLB.holdBadges(rec.data.holds) },
                         { header: gettext('Node'), dataIndex: 'node', width: 110, renderer: Ext.htmlEncode },
                         { header: gettext('Cores') + ' / max &middot; CPU', dataIndex: 'cpu', width: 190,
                             renderer: (v, md, rec) => PLB.sizeCell(rec.data.cores, rec.data.maxCores, v,
@@ -509,7 +523,7 @@
                     mem: running && live.maxmem ? Math.round(live.maxmem / 1048576) : c[8],
                     minMem: c[9], maxMem: c[10],
                     memPct: running && live.maxmem ? live.mem / live.maxmem * 100 : c[11],
-                    cpuTh: c[12], memTh: c[13],
+                    cpuTh: c[12], memTh: c[13], holds: c[14] || '',
                     change: lastChange[c[0]] || '<span style="opacity:0.6">' + gettext('no change needed') + '</span>',
                     live: !!running,
                 };

@@ -322,3 +322,61 @@ def test_run_keeps_storage_reserve(tmp_path: Path) -> None:
     actions = LxcAutoscale.run(api, {"ct1": guest}, _nodes(), _proxlb_config(tmp_path, defaults={"scale_disk": True}))  # type: ignore[arg-type]
     assert [(a.resource, a.applied) for a in actions] == [("disk", False)]
     assert api.resizes == [] and guest.disk.total == 8 * GB
+
+
+def test_hold_tags_are_parsed() -> None:
+    config = _config()
+
+    def holds(*tags: str) -> set[str]:
+        return LxcAutoscale.holds(config, _ct("ct1", 101, 1, 0, 512, 100, list(tags)))
+
+    assert holds() == set()
+    assert holds("plb_autoscale_no_down") == {"cpu_down", "ram_down", "disk_down"}
+    assert holds("plb_autoscale_no_up") == {"cpu_up", "ram_up", "disk_up"}
+    assert holds("plb_autoscale_no_cpu") == {"cpu_up", "cpu_down"}
+    assert holds("plb_autoscale_no_ram") == {"ram_up", "ram_down"}
+    assert holds("plb_autoscale_no_memory_down") == {"ram_down"}
+    assert holds("plb_autoscale_no_cpu_up", "plb_autoscale_no_ram_down") == {"cpu_up", "ram_down"}
+    assert holds("plb_autoscale_no_disk") == {"disk_up", "disk_down"}
+    assert holds("plb_autoscale_no_bogus", "plb_autoscale_no_cpu_sideways", "other_no_down") == set()
+
+
+def test_hold_tags_do_not_put_a_container_in_scope() -> None:
+    guest = _ct("ct1", 999, cores=1, cpu_percent=99, memory_mb=512, used_mb=500, tags=["plb_autoscale_no_down"])
+    assert _plan(_config(), guest) == []
+
+
+def test_no_down_keeps_cores_and_memory() -> None:
+    idle = ["plb_autoscale_no_down"]
+    guest = _ct("ct1", 101, cores=4, cpu_percent=1, memory_mb=8192, used_mb=500, tags=idle)
+    assert _plan(_config(), guest) == []
+    # also no clamp down to max_cores / max_memory
+    guest = _ct("ct1", 101, cores=12, cpu_percent=1, memory_mb=8192, used_mb=500, tags=idle)
+    assert _plan(_config(defaults={"max_memory": 4096}), guest) == []
+    # growing still works
+    guest = _ct("ct1", 101, cores=1, cpu_percent=95, memory_mb=1024, used_mb=1000, tags=idle)
+    assert [r for _, r, _, _ in _plan(_config(), guest)] == ["cores", "memory"]
+
+
+def test_no_up_and_single_resource_holds() -> None:
+    busy = _ct("ct1", 101, cores=1, cpu_percent=95, memory_mb=1024, used_mb=1000, tags=["plb_autoscale_no_up"])
+    assert _plan(_config(), busy) == []
+    busy.tags = ["plb_autoscale_no_cpu_up"]
+    assert [r for _, r, _, _ in _plan(_config(), busy)] == ["memory"]
+    busy.tags = ["plb_autoscale_no_ram"]
+    assert [r for _, r, _, _ in _plan(_config(), busy)] == ["cores"]
+    idle = _ct("ct1", 101, cores=4, cpu_percent=1, memory_mb=8192, used_mb=500, tags=["plb_autoscale_no_cpu_down"])
+    assert [r for _, r, _, _ in _plan(_config(), idle)] == ["memory"]
+    idle.tags = ["plb_autoscale_no_ram_down"]
+    assert [r for _, r, _, _ in _plan(_config(), idle)] == ["cores"]
+    # below min_cores is a "grow" and is blocked by no_cpu_up
+    small = _ct("ct1", 101, cores=1, cpu_percent=50, memory_mb=1024, used_mb=500, tags=["plb_autoscale_no_cpu_up"])
+    assert _plan(_config(defaults={"min_cores": 2}), small) == []
+
+
+def test_report_lists_holds() -> None:
+    guest = _ct("ct1", 101, cores=1, cpu_percent=50, memory_mb=1024, used_mb=500, tags=["plb_autoscale_no_cpu_down"])
+    config = Config.model_validate({"proxmox_api": {"hosts": ["pve1"], "user": "root@pam", "pass": "x"},
+                                    "lxc_autoscale": {"enable": True, "lxc_containers": [101]}})
+    report = LxcAutoscale.build_report(config, {guest.name: guest}, [])
+    assert report["containers"][0]["holds"] == ["cpu_down"]
