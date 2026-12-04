@@ -274,6 +274,14 @@ class Config(BaseModel):
         # scale down only on the average of the last `cpu_window_down` seconds.
         cpu_window: int = Field(default=60, ge=1)
         cpu_window_down: int = Field(default=3600, ge=1)
+        # OOM guard: read the node journals every `oom_check_interval` seconds
+        # (needs Sys.Syslog); on an OOM kill in an autoscaled container add the
+        # tag <tag>_no_ram_down and grow its memory by `oom_grow_percent` (0 = only tag).
+        # The first scan looks back `oom_lookback` seconds.
+        oom_guard: bool = True
+        oom_check_interval: int = Field(default=30, ge=1)
+        oom_grow_percent: int = Field(default=50, ge=0)
+        oom_lookback: int = Field(default=86400, ge=0)
         state_file: str = "/var/lib/proxlb/lxc_autoscale.json"
 
     class PowerManagement(BaseModel):

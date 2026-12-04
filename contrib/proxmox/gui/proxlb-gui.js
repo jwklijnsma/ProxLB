@@ -132,11 +132,13 @@
                 return '';
             }
             let names = { c: 'CPU', r: 'RAM', d: 'disk' };
-            let text = String(holds).split(',').map((h) => {
+            let codes = String(holds).split(',');
+            let oom = codes.indexOf('!') >= 0 ? ' ' + PLB.badge('OOM', '#d9534f') : '';
+            let text = codes.filter((h) => h !== '!').map((h) => {
                 let name = names[h.charAt(0)];
                 return name ? name + ' ' + (h.charAt(1) === '+' ? '\u2191' : '\u2193') : '';
             }).filter((t) => t).join(' ');
-            return text ? ' ' + PLB.badge(gettext('hold') + ' ' + text, '#777') : '';
+            return (text ? ' ' + PLB.badge(gettext('hold') + ' ' + text, '#777') : '') + oom;
         },
 
         // "checked every 1 min, last 20s ago" for the autoscale panel

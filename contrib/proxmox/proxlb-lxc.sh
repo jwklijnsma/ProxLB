@@ -315,6 +315,13 @@ if [ -n "$UPGRADE" ]; then
         deploy_source
     fi
     install_software
+    # LXC autoscale installs (role has VM.Config.CPU) also need Sys.Syslog for the OOM guard
+    for role in ProxLB ProxLBAgent; do
+        if pveum role list --output-format json | json_get "exit(!(grep { \$_->{roleid} eq \"$role\" && (\$_->{privs} // \"\") =~ /VM\\.Config\\.CPU/ && (\$_->{privs} // \"\") !~ /Sys\\.Syslog/ } @\$d))"; then
+            info "adding Sys.Syslog to role $role (OOM guard)"
+            pveum role modify "$role" --privs Sys.Syslog --append 1
+        fi
+    done
     ct systemctl restart proxlb-agent
     install_gui
     info "upgrade of CT $CTID done"
@@ -344,7 +351,8 @@ ROLE_PRIVS="Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate"
 # role already has these rights (keep them on re-runs), add VM.Config.CPU/Memory.
 if [ "$AUTOSCALE" = 1 ] || pveum role list --output-format json \
         | json_get 'exit(!(grep { $_->{roleid} eq "ProxLB" && ($_->{privs} // "") =~ /VM\.Config\.CPU/ } @$d))'; then
-    ROLE_PRIVS="$ROLE_PRIVS,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Options,Datastore.AllocateSpace"
+    # Sys.Syslog: the OOM guard reads the node journals (GET /nodes/{node}/journal)
+    ROLE_PRIVS="$ROLE_PRIVS,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Options,Datastore.AllocateSpace,Sys.Syslog"
 fi
 if pveum role list --output-format json | json_get 'exit(!(grep { $_->{roleid} eq "ProxLB" } @$d))'; then
     pveum role modify ProxLB --privs "$ROLE_PRIVS"

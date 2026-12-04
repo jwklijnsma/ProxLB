@@ -539,6 +539,13 @@ Differences to proxmox-lxc-autoscale: ProxLB only uses the Proxmox API (no SSH, 
 * or the container has the tag `plb_autoscale` (defaults) or `plb_autoscale_<tier>` (that tier).
 `ignore_lxc` always wins. ProxLB's own `plb_ignore` tag does not stop autoscaling (only migrations).
 
+**OOM guard (on by default):** every `oom_check_interval` seconds (default 30) ProxLB reads the new lines of each node's journal (`GET /nodes/{node}/journal`) and looks for kernel OOM kills in containers (`oom-kill: ... oom_memcg=/lxc/<id>`). For every autoscaled container with OOM kills it:
+* adds the tag `plb_autoscale_no_ram_down`, so its memory is **never scaled down again** (remove the tag yourself once the app is fixed),
+* grows its memory by `oom_grow_percent` (default `50`) right away, ignoring the cooldown, up to `max_memory` and the free host memory (`0` = only add the tag; a `..._no_ram_up` hold blocks the growth),
+* remembers the kills; the GUI shows a red **OOM** badge next to the container.
+
+The first scan looks back `oom_lookback` seconds (default 86400 = one day). Reading the journal needs **`Sys.Syslog`** for the ProxLB API user (`proxlb-lxc.sh --autoscale` and `--upgrade` add it to the `ProxLB` role); without it ProxLB logs a warning and the guard does nothing. Turn it off with `oom_guard: False`.
+
 **Hold tags (block one direction or one resource):** tag a container to keep autoscale from making certain changes. These tags only limit an autoscaled container; they never put one in scope.
 
 | Tag | Blocks |
@@ -574,7 +581,7 @@ After a change, the container is left alone for `cooldown` seconds. `scale_down:
 Proxmox refreshes guest usage about every 10 seconds (`pvestatd`), so checks faster than that mostly see the same numbers; `interval: 1` still reacts within one refresh. After a change a container waits `cooldown` seconds (default 600) before the next change; lower it for faster follow-up steps.
 
 **Permissions:** the ProxLB API user needs `VM.Config.CPU` and `VM.Config.Memory`, and for disk scaling `VM.Config.Disk`, `VM.Config.Options` (Proxmox checks it on LXC resize) and `Datastore.AllocateSpace` (on `/`, or `/vms/<id>` plus `/storage/<id>`):
-`pveum role modify ProxLB --privs Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Options,Datastore.AllocateSpace`
+`pveum role modify ProxLB --privs Datastore.Audit,Sys.Audit,VM.Audit,VM.Migrate,VM.Config.CPU,VM.Config.Memory,VM.Config.Disk,VM.Config.Options,Datastore.AllocateSpace,Sys.Syslog` (`Sys.Syslog` for the OOM guard)
 (`proxlb-lxc.sh` / `proxlb-external` do this with `--autoscale` and keep these rights on later runs).
 
 #### Example Configuration
@@ -617,5 +624,8 @@ lxc_autoscale:
   interval: 1                   # proxlb-agent: live check every second (0 = only with the runs)
   cpu_window: 60                # live: scale up on the CPU average of the last 60 s
   cpu_window_down: 3600         # live: scale down only on the CPU average of the last hour
+  oom_guard: True               # OOM kill seen -> tag <tag>_no_ram_down + grow memory (needs Sys.Syslog)
+  oom_grow_percent: 50          # memory growth after an OOM kill (0 = only the tag)
+  oom_check_interval: 30        # seconds between journal scans
   state_file: /var/lib/proxlb/lxc_autoscale.json
 ```
