@@ -740,6 +740,9 @@ class Agent:
             command = self.take_local_trigger()
             trigger = "cli"
 
+        # Start the live autoscale loop first, so that runs (also the startup
+        # preview) leave autoscaling to it.
+        self.ensure_live()
         ran = True
         if command:
             self.run_proxlb(command == "dryrun", trigger, node, auto)
@@ -752,7 +755,6 @@ class Agent:
             self.next_run = now_ts() + schedule_seconds(self.cfg)
         else:
             ran = False
-        self.ensure_live()
         ran = self.collect_live() or ran
         self.startup_run_done = True
         self.publish(node, auto, force=ran)
