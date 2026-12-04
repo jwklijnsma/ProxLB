@@ -81,6 +81,7 @@ class ProxLbData(BaseModel):
         node_relationships: list[str]
         node_relationships_strict: bool
         type: GuestType
+        uptime: int = 0  # seconds, 0 = unknown
 
         def metric(self, name: BalancingResource) -> Metric:
             if name == BalancingResource.Cpu:

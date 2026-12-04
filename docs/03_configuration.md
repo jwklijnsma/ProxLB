@@ -539,6 +539,15 @@ Differences to proxmox-lxc-autoscale: ProxLB only uses the Proxmox API (no SSH, 
 * or the container has the tag `plb_autoscale` (defaults) or `plb_autoscale_<tier>` (that tier).
 `ignore_lxc` always wins. ProxLB's own `plb_ignore` tag does not stop autoscaling (only migrations).
 
+**Safe scale-down (defaults):** growing is fast, shrinking is slow and never below what a container really needed:
+* **never below the peak:** memory not below `memory_peak_headroom` (1.3) x the highest use of the last `memory_peak_window` (7 days), cores not below `cpu_peak_headroom` (1.25) x the busiest minute of the last `cpu_peak_window` (24 h), both from the container's RRD history (`cf=MAX`, cached 10 minutes). Without history nothing is scaled down.
+* **wait:** only `cooldown_down` seconds (24 h) after the last change of the container and `min_uptime_down` seconds (24 h) after it (re)started; growing still only waits `cooldown`.
+* **in steps:** at most `down_step_percent` (50%) per scale-down, so 8 GB goes 4 GB, then (a day later) 2 GB, ...
+* **flap guard:** a container that has to grow again within `flap_window` (7 days) after a scale-down keeps that size as its minimum for `flap_floor_duration` (30 days); the report lists it under `floors`.
+* explicit limits (`max_cores`, `max_memory`) are still enforced right away.
+
+Set `cooldown_down: 0`, `min_uptime_down: 0` and `down_step_percent: 100` for the old one-step behaviour.
+
 **OOM guard (on by default):** every `oom_check_interval` seconds (default 30) ProxLB reads the new lines of each node's journal (`GET /nodes/{node}/journal`) and looks for kernel OOM kills in containers (`oom-kill: ... oom_memcg=/lxc/<id>`). For every autoscaled container with OOM kills it:
 * adds the tag `plb_autoscale_no_ram_down`, so its memory is **never scaled down again** (remove the tag yourself once the app is fixed),
 * grows its memory by `oom_grow_percent` (default `50`) right away, ignoring the cooldown, up to `max_memory` and the free host memory (`0` = only add the tag; a `..._no_ram_up` hold blocks the growth),
@@ -627,5 +636,10 @@ lxc_autoscale:
   oom_guard: True               # OOM kill seen -> tag <tag>_no_ram_down + grow memory (needs Sys.Syslog)
   oom_grow_percent: 50          # memory growth after an OOM kill (0 = only the tag)
   oom_check_interval: 30        # seconds between journal scans
+  cooldown_down: 86400          # scale down only 24 h after the last change ...
+  min_uptime_down: 86400        # ... and 24 h after a (re)start
+  down_step_percent: 50         # at most -50% per scale-down
+  memory_peak_window: 604800    # never below 1.3x the memory peak of 7 days
+  cpu_peak_window: 86400        # never below 1.25x the busiest minute of 24 h
   state_file: /var/lib/proxlb/lxc_autoscale.json
 ```
