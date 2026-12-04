@@ -19,7 +19,7 @@ import math
 import os
 import re
 import time
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 from pydantic import BaseModel
 from proxlb.utils.config_parser import Config
 from proxlb.utils.logger import SystemdLogger
@@ -84,6 +84,16 @@ class AutoscaleState(BaseModel):
     oom_since: dict[str, int] = {}
     oom_seen: list[str] = []
     oom: dict[str, dict[str, Any]] = {}
+    # safe scale-down: time of the last scale-down per container and resource,
+    # learned minimum sizes after flapping: {vmid: {resource: [size, until]}}
+    last_down: dict[str, dict[str, float]] = {}
+    floors: dict[str, dict[str, list[float]]] = {}
+
+
+# Peak usage of a container: (memory MB over memory_peak_window, cores over cpu_peak_window); None = unknown
+Peaks = tuple[Optional[float], Optional[float]]
+PeakProvider = Callable[[ProxLbData.Guest], Peaks]
+PEAK_CACHE_SECONDS = 600
 
 
 # kernel: "oom-kill:constraint=CONSTRAINT_MEMCG,...,oom_memcg=/lxc/132/ns,task_memcg=...,task=python3,pid=..."
@@ -200,6 +210,7 @@ class LxcAutoscale:
         now: float,
         cpu_down: Optional[dict[int, Optional[float]]] = None,
         quiet: bool = False,
+        peaks: Optional[PeakProvider] = None,
     ) -> list[ScaleAction]:
         """Decide all scaling actions of this run. No side effects.
 
@@ -223,6 +234,20 @@ class LxcAutoscale:
                 continue
             hold = LxcAutoscale.holds(config, guest)
             last = state.last_change.get(str(guest.id), 0.0)
+            # Scale-down only after cooldown_down since the last change and min_uptime_down after a start
+            may_shrink = (limits.scale_down and now - last >= config.cooldown_down
+                          and (guest.uptime <= 0 or guest.uptime >= config.min_uptime_down))
+            learned = {res: value for res, (value, until) in state.floors.get(str(guest.id), {}).items()
+                       if until > now}
+            peak_cache: list[Peaks] = []
+
+            def peak() -> Peaks:
+                if peaks is None:
+                    return (0.0, 0.0)  # no history source: only the usage rules apply
+                if not peak_cache:
+                    peak_cache.append(peaks(guest))
+                return peak_cache[0]
+
             if now - last < config.cooldown:
                 logger.debug(f"LXC autoscale: {guest.name} ({guest.id}) is in cooldown.")
                 continue
@@ -252,7 +277,7 @@ class LxcAutoscale:
                     guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores,
                     new=limits.min_cores, usage_percent=round(cpu_percent, 1), tier=limits.tier,
                     reason=f"cores {cores} < min_cores {limits.min_cores}"))
-            elif "cpu_down" not in hold and (cores > max_cores or (limits.scale_down and cpu_low
+            elif "cpu_down" not in hold and (cores > max_cores or (may_shrink and cpu_low
                                                                    and cores > limits.min_cores)):
                 # Right-size in one step: the fewest cores that bring the usage
                 # back to the middle of both thresholds, within min/max_cores.
@@ -260,8 +285,18 @@ class LxcAutoscale:
                 cores_in_use = cores * usage / 100
                 needed = math.ceil(cores_in_use * 100 / max(target_cpu, 1))
                 new_cores = min(max(needed, limits.min_cores, 1), max_cores)
-                if not limits.scale_down:
+                if not (may_shrink and cpu_low):
                     new_cores = max_cores  # only enforce the limit, never shrink below it
+                else:
+                    # never below the peak, the learned minimum or one step down
+                    peak_cores = peak()[1]
+                    if peak_cores is None:
+                        new_cores = cores  # no history: keep
+                    else:
+                        new_cores = max(new_cores, math.ceil(peak_cores * config.cpu_peak_headroom - 1e-9),
+                                        math.ceil(cores * (1 - config.down_step_percent / 100)),
+                                        int(learned.get("cores", 0)))
+                        new_cores = min(new_cores, max_cores)
                 if new_cores < cores:
                     reason = (f"cores {cores} > max_cores {max_cores}" if cores > max_cores
                               else f"cpu {usage:.1f}% < {limits.cpu_lower_threshold:g}%")
@@ -320,8 +355,14 @@ class LxcAutoscale:
                     guest=guest.name, vmid=guest.id, node=guest.node_current, resource="memory", old=memory_mb,
                     new=max(limits.max_memory, limits.min_memory), usage_percent=round(memory_percent, 1),
                     tier=limits.tier, reason=f"memory {memory_mb} MB > max_memory {limits.max_memory} MB"))
-            elif limits.scale_down and memory_percent < limits.memory_lower_threshold and memory_mb > limits.min_memory:
-                floor = max(limits.min_memory, math.ceil(used_mb * 100 / max(target_memory, 1)))
+            elif may_shrink and memory_percent < limits.memory_lower_threshold and memory_mb > limits.min_memory:
+                peak_mb = peak()[0]
+                if peak_mb is None:
+                    continue  # no history: keep
+                floor = max(limits.min_memory, math.ceil(used_mb * 100 / max(target_memory, 1)),
+                            math.ceil(peak_mb * config.memory_peak_headroom / 64) * 64,
+                            math.ceil(memory_mb * (1 - config.down_step_percent / 100) / 64) * 64,
+                            int(learned.get("memory", 0)))
                 if limits.max_memory is not None:
                     floor = min(floor, limits.max_memory)
                 decrease = memory_mb - floor
@@ -373,6 +414,8 @@ class LxcAutoscale:
                 "memory_thresholds": [limits.memory_lower_threshold, limits.memory_upper_threshold],
                 "holds": sorted(LxcAutoscale.holds(config, guest)),
                 "oom": LxcAutoscale.last_state.oom.get(str(guest.id)),
+                "floors": {res: int(value) for res, (value, until)
+                           in LxcAutoscale.last_state.floors.get(str(guest.id), {}).items() if until > time.time()},
             })
         report["actions"] = [action.model_dump() for action in actions]
         return report
@@ -444,8 +487,9 @@ class LxcAutoscale:
             oom_actions = LxcAutoscale.handle_oom(proxmox_api, config, guests, nodes, oom_state, kills, now, dry_run)
             state_changed = not dry_run
         oom_vmids = {a.vmid for a in oom_actions}
-        actions = oom_actions + [a for a in LxcAutoscale.plan(config, guests, nodes, state, now, cpu_down, quiet)
-                                 if not (a.vmid in oom_vmids and a.resource == "memory")]
+        planned = LxcAutoscale.plan(config, guests, nodes, state, now, cpu_down, quiet,
+                                    LxcAutoscale.peak_provider(proxmox_api, config, now))
+        actions = oom_actions + [a for a in planned if not (a.vmid in oom_vmids and a.resource == "memory")]
         if not actions:
             logger.debug("LXC autoscale: no container needs scaling.")
 
@@ -466,6 +510,7 @@ class LxcAutoscale:
                 continue
             action.applied = True
             state.last_change[str(action.vmid)] = now
+            LxcAutoscale.remember_direction(config, state, action, now, prefix)
             guest = guests.get(action.guest)
             if guest is not None:
                 if action.resource == "cores":
@@ -480,6 +525,70 @@ class LxcAutoscale:
             LxcAutoscale.save_state(config.state_file, state)
         LxcAutoscale.last_state = state
         return actions
+
+    # -- safe scale-down --------------------------------------------------------
+    _peak_cache: dict[int, tuple[float, Peaks]] = {}
+
+    @staticmethod
+    def rrd_timeframe(seconds: int) -> str:
+        for name, span in (("hour", 3600), ("day", 86400), ("week", 604800), ("month", 2678400)):
+            if seconds <= span:
+                return name
+        return "year"
+
+    @staticmethod
+    def peak_provider(proxmox_api: ProxmoxApi, config: Config.LxcAutoscale, now: float) -> PeakProvider:
+        """Peak memory (MB) and cores of a container from its RRD history (MAX), cached for 10 minutes."""
+        def provider(guest: ProxLbData.Guest) -> Peaks:
+            cached = LxcAutoscale._peak_cache.get(guest.id)
+            if cached is not None and now - cached[0] < PEAK_CACHE_SECONDS:
+                return cached[1]
+            result = LxcAutoscale.fetch_peaks(proxmox_api, config, guest, now)
+            LxcAutoscale._peak_cache[guest.id] = (now, result)
+            return result
+        return provider
+
+    @staticmethod
+    def fetch_peaks(proxmox_api: ProxmoxApi, config: Config.LxcAutoscale, guest: ProxLbData.Guest,
+                    now: float) -> Peaks:
+        def points(window: int) -> Optional[list[dict[str, Any]]]:
+            try:
+                data = proxmox_api.nodes(guest.node_current).lxc(guest.id).rrddata.get(
+                    timeframe=LxcAutoscale.rrd_timeframe(window), cf="MAX")
+            except Exception as error:  # pylint: disable=broad-except
+                logger.warning(f"LXC autoscale: no usage history for {guest.name} ({guest.id}): {error}. "
+                               "Not scaled down.")
+                return None
+            return [p for p in data or [] if float(p.get("time", now)) >= now - window]
+
+        memory_points = points(config.memory_peak_window)
+        cpu_points = memory_points if config.cpu_peak_window == config.memory_peak_window \
+            else points(config.cpu_peak_window)
+        peak_mb: Optional[float] = None
+        peak_cores: Optional[float] = None
+        if memory_points:
+            peak_mb = max(float(p.get("mem") or 0) for p in memory_points) / MB
+        if cpu_points:
+            peak_cores = max(float(p.get("cpu") or 0) * float(p.get("maxcpu") or guest.cpu.total)
+                             for p in cpu_points)
+        return peak_mb, peak_cores
+
+    @staticmethod
+    def remember_direction(config: Config.LxcAutoscale, state: AutoscaleState, action: ScaleAction,
+                           now: float, prefix: str) -> None:
+        """Flap guard: remember scale-downs; growing again soon after one makes that size the minimum."""
+        if action.resource == "disk":
+            return
+        key = str(action.vmid)
+        if action.new < action.old:
+            state.last_down.setdefault(key, {})[action.resource] = now
+            return
+        down = state.last_down.get(key, {}).get(action.resource)
+        if down is not None and now - down <= config.flap_window and config.flap_floor_duration > 0:
+            state.floors.setdefault(key, {})[action.resource] = [float(action.new), now + config.flap_floor_duration]
+            days = config.flap_floor_duration / 86400
+            logger.warning(f"{prefix}: {action.guest} ({action.vmid}) grew again after a scale-down: "
+                           f"{action.resource} stays >= {action.new} for {days:g} days.")
 
     # -- OOM guard ------------------------------------------------------------
     _oom_checked: float = 0.0
