@@ -65,7 +65,8 @@ def _live(tmp_path: Path, resources: list[dict[str, Any]], hour_cpu: float | Non
     config = Config.model_validate({
         "proxmox_api": {"hosts": ["pve1"], "user": "root@pam", "pass": "x"},
         "lxc_autoscale": dict({"enable": True, "dry_run": False, "interval": 1, "lxc_containers": [],
-                               "state_file": str(tmp_path / "state.json")}, **cfg),
+                               "state_file": str(tmp_path / "state.json"),
+                               "cooldown_down": 0, "min_uptime_down": 0, "down_step_percent": 100}, **cfg),
     })
     api = MagicMock()
     api.cluster.resources.get.return_value = resources
@@ -81,14 +82,15 @@ def test_live_check_uses_one_api_call_and_hour_seed(tmp_path: Path) -> None:
     # only the tagged, running container; one resources call; one RRD seed call
     assert [c["vmid"] for c in report["containers"]] == [101]
     assert api.cluster.resources.get.call_count == 1
-    assert api.nodes.return_value.lxc.return_value.rrddata.get.call_count == 1
+    # one RRD call for the CPU seed, two for the peaks (memory week, CPU day)
+    assert api.nodes.return_value.lxc.return_value.rrddata.get.call_count == 3
     # hour average 2% < 20%: right-sized right away from the seed (0.08 cores -> 1)
     assert [(a["resource"], a["old"], a["new"], a["applied"]) for a in report["actions"]] == [("cores", 4, 1, True)]
     api.nodes.return_value.lxc.return_value.config.put.assert_called_once_with(cores=1)
     # next check: same container in cooldown, no second seed call
     clock.now += 1
     assert live.check()["actions"] == []
-    assert api.nodes.return_value.lxc.return_value.rrddata.get.call_count == 1
+    assert api.nodes.return_value.lxc.return_value.rrddata.get.call_count == 3  # seed and peaks are cached
 
 
 def test_live_without_history_never_scales_down(tmp_path: Path) -> None:
@@ -128,7 +130,8 @@ def test_live_scale_down_waits_for_the_long_window(tmp_path: Path) -> None:
         if actions:
             break
         clock.now += 1
-    assert [(a["resource"], a["old"], a["new"]) for a in actions] == [("cores", 4, 1)]
+    # the history (50% of 4 cores = 2 cores peak) keeps 3 cores (1.25x)
+    assert [(a["resource"], a["old"], a["new"]) for a in actions] == [("cores", 4, 3)]
 
 
 def test_live_loop_prints_one_json_line_per_check(tmp_path: Path) -> None:

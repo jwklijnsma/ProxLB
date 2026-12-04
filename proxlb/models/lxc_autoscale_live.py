@@ -97,6 +97,7 @@ class LiveAutoscale:
             guests[str(res.get("name") or res["vmid"])] = ProxLbData.Guest.model_validate({
                 "name": str(res.get("name") or res["vmid"]), "id": int(res["vmid"]),
                 "node_current": res["node"], "node_target": res["node"], "processed": False, "pressure_hot": False,
+                "uptime": int(res.get("uptime") or 0),
                 "tags": _tags(res.get("tags")), "pools": [res["pool"]] if res.get("pool") else [],
                 "ha_rules": [], "affinity_groups": [], "anti_affinity_groups": [], "ignore": False,
                 "node_relationships": [], "node_relationships_strict": False, "type": Config.GuestType.Ct,

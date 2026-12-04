@@ -210,6 +210,7 @@ class Guests:
                         name=guest['name'],
                         id=guest['vmid'],
                         node_current=node,
+                        uptime=int(guest.get('uptime') or 0),
                         node_target=node,
                         processed=False,
                         pressure_hot=False,
