@@ -251,6 +251,8 @@ test('LXC autoscale format 2: tier limits table and check interval', () => {
     assert.match(text(PLBh.holdBadges('c-,r-')), /hold CPU \u2193 RAM \u2193/);
     assert.match(text(PLBh.holdBadges('c+,d+')), /hold CPU \u2191 disk \u2191/);
     assert.strictEqual(PLBh.holdBadges(''), '');
+    assert.match(text(PLBh.holdBadges('r-,!')), /hold RAM \u2193\s*OOM/);
+    assert.match(PLBh.holdBadges('!'), /#d9534f/);
     assert.match(me.scaleTitle, /active - checked every 1 min, last 2\ds ago - 2 container\(s\)/);
     assert.match(text(me.summary.html), /LXC autoscale: on 2 container\(s\) .* checked every 1 min/);
     const PLB = loadPlugin().ctx.PVE.ProxLB;

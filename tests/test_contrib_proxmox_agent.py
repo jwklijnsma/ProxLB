@@ -186,6 +186,7 @@ class TestAutoscaleStatus(unittest.TestCase):
     def test_holds_are_compact(self) -> None:
         self.assertEqual(agent.compact_holds(["ram_down", "cpu_down", "disk_up"]), "c-,r-,d+")
         self.assertEqual(agent.compact_holds([]), "")
+        self.assertEqual(agent.compact_holds(["ram_down"], oom=True), "r-,!")
         data = json.loads(json.dumps(AUTOSCALE_DATA))
         data["autoscale"]["containers"][0]["holds"] = ["cpu_down", "ram_down"]
         block = agent.build_autoscale(data, 2)
