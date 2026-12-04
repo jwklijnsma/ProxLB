@@ -438,9 +438,11 @@ class LxcAutoscale:
         state_changed = False
         if config.oom_guard and now - LxcAutoscale._oom_checked >= config.oom_check_interval:
             LxcAutoscale._oom_checked = now
-            kills = LxcAutoscale.scan_oom(proxmox_api, nodes, state, now, config.oom_lookback)
-            oom_actions = LxcAutoscale.handle_oom(proxmox_api, config, guests, nodes, state, kills, now, dry_run)
-            state_changed = True
+            # A dry-run only previews: it works on a copy, so the kills stay new for the next real run.
+            oom_state = state.model_copy(deep=True) if dry_run else state
+            kills = LxcAutoscale.scan_oom(proxmox_api, nodes, oom_state, now, config.oom_lookback)
+            oom_actions = LxcAutoscale.handle_oom(proxmox_api, config, guests, nodes, oom_state, kills, now, dry_run)
+            state_changed = not dry_run
         oom_vmids = {a.vmid for a in oom_actions}
         actions = oom_actions + [a for a in LxcAutoscale.plan(config, guests, nodes, state, now, cpu_down, quiet)
                                  if not (a.vmid in oom_vmids and a.resource == "memory")]
