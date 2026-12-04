@@ -13,9 +13,11 @@ without a restart.
 __license__ = "GPL-3.0"
 
 
+import hashlib
 import json
 import math
 import os
+import re
 import time
 from typing import Any, Literal, Optional
 from pydantic import BaseModel
@@ -78,6 +80,17 @@ class ScaleAction(BaseModel):
 
 class AutoscaleState(BaseModel):
     last_change: dict[str, float] = {}
+    # OOM guard: journal read up to (per node), recently seen lines, kills per container
+    oom_since: dict[str, int] = {}
+    oom_seen: list[str] = []
+    oom: dict[str, dict[str, Any]] = {}
+
+
+# kernel: "oom-kill:constraint=CONSTRAINT_MEMCG,...,oom_memcg=/lxc/132/ns,task_memcg=...,task=python3,pid=..."
+OOM_RE = re.compile(r"oom-kill:.*?oom_memcg=/lxc/(\d+)\b.*?,task=([^,]+)")
+OOM_OVERLAP = 10        # seconds of journal read twice (late writes); duplicates are filtered
+OOM_SEEN_KEEP = 500     # line hashes kept to filter those duplicates
+OOM_REGROW_GAP = 120    # seconds between two OOM growths of the same container
 
 
 class LxcAutoscale:
@@ -359,6 +372,7 @@ class LxcAutoscale:
                 "cpu_thresholds": [limits.cpu_lower_threshold, limits.cpu_upper_threshold],
                 "memory_thresholds": [limits.memory_lower_threshold, limits.memory_upper_threshold],
                 "holds": sorted(LxcAutoscale.holds(config, guest)),
+                "oom": LxcAutoscale.last_state.oom.get(str(guest.id)),
             })
         report["actions"] = [action.model_dump() for action in actions]
         return report
@@ -420,7 +434,16 @@ class LxcAutoscale:
         prefix = "LXC autoscale (dry-run)" if dry_run else "LXC autoscale"
         state = LxcAutoscale.load_state(config.state_file)
         now = time.time()
-        actions = LxcAutoscale.plan(config, guests, nodes, state, now, cpu_down, quiet)
+        oom_actions: list[ScaleAction] = []
+        state_changed = False
+        if config.oom_guard and now - LxcAutoscale._oom_checked >= config.oom_check_interval:
+            LxcAutoscale._oom_checked = now
+            kills = LxcAutoscale.scan_oom(proxmox_api, nodes, state, now, config.oom_lookback)
+            oom_actions = LxcAutoscale.handle_oom(proxmox_api, config, guests, nodes, state, kills, now, dry_run)
+            state_changed = True
+        oom_vmids = {a.vmid for a in oom_actions}
+        actions = oom_actions + [a for a in LxcAutoscale.plan(config, guests, nodes, state, now, cpu_down, quiet)
+                                 if not (a.vmid in oom_vmids and a.resource == "memory")]
         if not actions:
             logger.debug("LXC autoscale: no container needs scaling.")
 
@@ -451,6 +474,107 @@ class LxcAutoscale:
                 else:
                     guest.memory.total = action.new * MB
 
-        if not dry_run and actions:
+        if (not dry_run and actions) or state_changed:
             LxcAutoscale.save_state(config.state_file, state)
+        LxcAutoscale.last_state = state
+        return actions
+
+    # -- OOM guard ------------------------------------------------------------
+    _oom_checked: float = 0.0
+    _oom_warned: bool = False
+    last_state: AutoscaleState = AutoscaleState()
+
+    @staticmethod
+    def scan_oom(proxmox_api: ProxmoxApi, nodes: dict[str, ProxLbData.Node], state: AutoscaleState,
+                 now: float, lookback: int) -> dict[int, tuple[int, str]]:
+        """
+        Read the new journal lines of every node (GET /nodes/{node}/journal,
+        needs Sys.Syslog) and count the kernel OOM kills per container:
+        {vmid: (kills, last killed task)}.
+        """
+        kills: dict[int, tuple[int, str]] = {}
+        seen = set(state.oom_seen)
+        until = int(now)
+        for node in nodes:
+            since = state.oom_since.get(node, until - lookback) - OOM_OVERLAP
+            try:
+                lines = proxmox_api.nodes(node).journal.get(since=max(since, 0), until=until)
+            except Exception as error:  # pylint: disable=broad-except
+                if not LxcAutoscale._oom_warned:
+                    logger.warning(f"LXC autoscale: OOM guard cannot read the journal of {node} ({error}). "
+                                   "The ProxLB API user needs Sys.Syslog on /nodes.")
+                    LxcAutoscale._oom_warned = True
+                continue
+            state.oom_since[node] = until
+            for line in lines or []:
+                text = str(line)
+                match = OOM_RE.search(text)
+                if not match:
+                    continue
+                digest = hashlib.sha1(f"{node} {text}".encode()).hexdigest()[:16]
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                state.oom_seen.append(digest)
+                vmid = int(match.group(1))
+                count, _ = kills.get(vmid, (0, ""))
+                kills[vmid] = (count + 1, match.group(2).strip())
+        del state.oom_seen[:-OOM_SEEN_KEEP]
+        return kills
+
+    @staticmethod
+    def handle_oom(proxmox_api: ProxmoxApi, config: Config.LxcAutoscale, guests: dict[str, ProxLbData.Guest],
+                   nodes: dict[str, ProxLbData.Node], state: AutoscaleState, kills: dict[int, tuple[int, str]],
+                   now: float, dry_run: bool) -> list[ScaleAction]:
+        """
+        For every autoscaled container with OOM kills: add the hold tag
+        `<tag>_no_ram_down` (memory never goes lower) and grow the memory by
+        `oom_grow_percent` right away (ignores the cooldown, keeps max_memory
+        and the host reserve).
+        """
+        prefix = "LXC autoscale (dry-run)" if dry_run else "LXC autoscale"
+        by_id = {g.id: g for g in guests.values() if g.type == Config.GuestType.Ct}
+        hold_tag = f"{config.tag}_no_ram_down"
+        actions: list[ScaleAction] = []
+        for vmid, (count, task) in sorted(kills.items()):
+            guest = by_id.get(vmid)
+            limits = LxcAutoscale.resolve_limits(config, guest) if guest is not None else None
+            if guest is None or limits is None:
+                logger.info(f"{prefix}: OOM kill in container {vmid} ({task}), not autoscaled: ignored.")
+                continue
+            previous = state.oom.get(str(vmid), {})
+            last_grow = float(previous.get("g", 0.0))
+            state.oom[str(vmid)] = {"t": now, "n": int(previous.get("n", 0)) + count, "task": task, "g": last_grow}
+            logger.warning(f"{prefix}: {guest.name} ({vmid}) on {guest.node_current}: {count} OOM kill(s) "
+                           f"(last: {task}).")
+            if hold_tag not in guest.tags:
+                if not dry_run:
+                    try:
+                        proxmox_api.nodes(guest.node_current).lxc(vmid).config.put(
+                            tags=";".join(guest.tags + [hold_tag]))
+                    except Exception as error:  # pylint: disable=broad-except
+                        logger.error(f"{prefix}: tagging {guest.name} ({vmid}) with {hold_tag} failed: {error}")
+                logger.info(f"{prefix}: {guest.name} ({vmid}) tagged {hold_tag}: memory is never scaled down.")
+                guest.tags.append(hold_tag)  # also in dry-run, so the plan of this run respects it
+            if config.oom_grow_percent <= 0 or "ram_up" in LxcAutoscale.holds(config, guest) \
+                    or now - last_grow < OOM_REGROW_GAP:
+                continue
+            memory_mb = int(guest.memory.total // MB)
+            new_mb = int(math.ceil(memory_mb * (1 + config.oom_grow_percent / 100) / 64) * 64)
+            if limits.max_memory is not None:
+                new_mb = min(new_mb, limits.max_memory)
+            node = nodes.get(guest.node_current)
+            if node is not None:
+                host_free_mb = int((node.memory.total * (1 - config.reserve_memory_percent / 100)
+                                    - node.memory.used) // MB)
+                new_mb = min(new_mb, memory_mb + max(host_free_mb, 0))
+            if new_mb <= memory_mb:
+                logger.warning(f"{prefix}: {guest.name} ({vmid}) cannot grow after the OOM kill "
+                               "(max_memory or host memory reached).")
+                continue
+            state.oom[str(vmid)]["g"] = now
+            actions.append(ScaleAction(
+                guest=guest.name, vmid=vmid, node=guest.node_current, resource="memory", old=memory_mb, new=new_mb,
+                usage_percent=round(guest.memory.used / guest.memory.total * 100, 1) if guest.memory.total else 0.0,
+                tier=limits.tier, reason=f"OOM kill ({task}), +{config.oom_grow_percent}%"))
         return actions
