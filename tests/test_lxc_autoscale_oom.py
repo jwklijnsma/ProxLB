@@ -160,3 +160,20 @@ def test_guard_runs_only_every_check_interval(tmp_path: Path) -> None:
 
 def test_memory_mb_helper_consistent() -> None:
     assert MB == 1024 * 1024
+
+
+def test_dry_run_does_not_consume_kills(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    guest = _ct("ct1", 101, cores=1, cpu_percent=50, memory_mb=512, used_mb=300, tags=[])
+    api = _api([_kill(101, "python3")])
+    preview = LxcAutoscale.run(api, {guest.name: guest}, _nodes(), config, dry_run=True)
+    assert [(a.resource, a.applied) for a in preview] == [("memory", False)]
+    api.nodes.return_value.lxc.return_value.config.put.assert_not_called()
+    state = LxcAutoscale.load_state(config.lxc_autoscale.state_file)
+    assert state.oom == {} and state.oom_since == {}
+    # the next real run still sees the kill and acts on it
+    LxcAutoscale._oom_checked = 0.0
+    guest.tags = []
+    actions = LxcAutoscale.run(api, {guest.name: guest}, _nodes(), config)
+    assert [(a.resource, a.old, a.new, a.applied) for a in actions] == [("memory", 512, 768, True)]
+    api.nodes.return_value.lxc.return_value.config.put.assert_any_call(tags="plb_autoscale_no_ram_down")
