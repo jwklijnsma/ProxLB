@@ -475,6 +475,18 @@ class TestAgentLoop(unittest.TestCase):
             finally:
                 a.stop_live()
 
+    def test_live_starts_before_the_startup_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.make_autoscale_agent(tmp, ["proxlb"])
+            a.startup_run_done = False
+            seen: list[bool] = []
+            a.run_proxlb = lambda *args, **kw: seen.append(a.live is not None)
+            try:
+                a.tick()
+                self.assertEqual(seen, [True])  # the startup preview ran with the live loop already up
+            finally:
+                a.stop_live()
+
     def test_full_run_skips_autoscale_while_live(self) -> None:
         autoscale: dict[str, Any] = {"enable": True, "interval": 1}
         cfg: dict[str, Any] = dict(CFG, lxc_autoscale=autoscale)
