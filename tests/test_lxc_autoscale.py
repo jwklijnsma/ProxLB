@@ -8,7 +8,7 @@ __license__ = "GPL-3.0"
 from pathlib import Path
 from typing import Any
 
-from proxlb.models.lxc_autoscale import MB, AutoscaleState, LxcAutoscale
+from proxlb.models.lxc_autoscale import MB, AutoscaleState, LxcAutoscale, ScaleAction
 from proxlb.utils.config_parser import Config
 from proxlb.utils.proxlb_data import ProxLbData
 from .utils import create_guest, create_node
@@ -38,7 +38,9 @@ def _nodes(cores: int = 16, memory_gb: int = 64, used_gb: float = 16) -> dict[st
 
 
 def _config(**kwargs: Any) -> Config.LxcAutoscale:
-    values: dict[str, Any] = {"enable": True, "dry_run": False, "lxc_containers": [101]}
+    # the usage rules on their own: no scale-down cooldown/uptime wait, no step limit
+    values: dict[str, Any] = {"enable": True, "dry_run": False, "lxc_containers": [101],
+                              "cooldown_down": 0, "min_uptime_down": 0, "down_step_percent": 100}
     values.update(kwargs)
     return Config.LxcAutoscale.model_validate(values)
 
@@ -380,3 +382,108 @@ def test_report_lists_holds() -> None:
                                     "lxc_autoscale": {"enable": True, "lxc_containers": [101]}})
     report = LxcAutoscale.build_report(config, {guest.name: guest}, [])
     assert report["containers"][0]["holds"] == ["cpu_down"]
+
+
+# -- safe scale-down (defaults) -------------------------------------------------
+def _safe(**kwargs: Any) -> Config.LxcAutoscale:
+    values: dict[str, Any] = {"enable": True, "dry_run": False, "lxc_containers": [101]}
+    values.update(kwargs)
+    return Config.LxcAutoscale.model_validate(values)
+
+
+def _peaks(memory_mb: float | None, cores: float | None) -> Any:
+    return lambda guest: (memory_mb, cores)
+
+
+def _safe_plan(config: Config.LxcAutoscale, guest: ProxLbData.Guest, peaks: Any,
+               state: AutoscaleState | None = None) -> list[tuple[str, int, int]]:
+    actions = LxcAutoscale.plan(config, {guest.name: guest}, _nodes(), state or AutoscaleState(), NOW,
+                                peaks=peaks)
+    return [(a.resource, a.old, a.new) for a in actions]
+
+
+def _idle(memory_mb: int = 8192, cores: int = 4, uptime: int = 10 * 86400) -> ProxLbData.Guest:
+    guest = _ct("ct1", 101, cores=cores, cpu_percent=1, memory_mb=memory_mb, used_mb=200)
+    guest.uptime = uptime
+    return guest
+
+
+def test_safe_defaults() -> None:
+    config = _safe()
+    assert (config.cooldown_down, config.min_uptime_down, config.down_step_percent) == (86400, 86400, 50)
+    assert (config.memory_peak_headroom, config.cpu_peak_headroom) == (1.3, 1.25)
+
+
+def test_scale_down_never_below_the_peak() -> None:
+    # used 200 MB now, but 3000 MB at the peak of the week -> keep >= 3900 MB (1.3x)
+    assert _safe_plan(_safe(down_step_percent=100), _idle(), _peaks(3000, 0.5)) == [
+        ("cores", 4, 1), ("memory", 8192, 3904)]
+    # CPU: peak 3 cores -> keep 4 (1.25x): no change of the cores
+    assert [r for r, _, _ in _safe_plan(_safe(down_step_percent=100), _idle(), _peaks(100, 3.0))] == ["memory"]
+    # peak 1.5 cores -> 2
+    assert _safe_plan(_safe(down_step_percent=100), _idle(), _peaks(100, 1.5))[0] == ("cores", 4, 2)
+
+
+def test_scale_down_in_steps() -> None:
+    # at most 50% per step: 8192 -> 4096, 4 -> 2 cores
+    assert _safe_plan(_safe(), _idle(), _peaks(100, 0.1)) == [("cores", 4, 2), ("memory", 8192, 4096)]
+
+
+def test_no_scale_down_without_history() -> None:
+    assert _safe_plan(_safe(), _idle(), _peaks(None, None)) == []
+
+
+def test_no_scale_down_soon_after_a_change_or_a_start() -> None:
+    state = AutoscaleState(last_change={"101": NOW - 3600})  # changed an hour ago
+    assert _safe_plan(_safe(), _idle(), _peaks(100, 0.1), state) == []
+    assert _safe_plan(_safe(), _idle(uptime=3600), _peaks(100, 0.1)) == []  # restarted an hour ago
+    state = AutoscaleState(last_change={"101": NOW - 2 * 86400})
+    assert _safe_plan(_safe(), _idle(), _peaks(100, 0.1), state) != []
+
+
+def test_scale_up_is_not_slowed_down() -> None:
+    guest = _ct("ct1", 101, cores=1, cpu_percent=95, memory_mb=1024, used_mb=1000)
+    guest.uptime = 60
+    state = AutoscaleState(last_change={"101": NOW - 700})
+    assert [r for r, _, _ in _safe_plan(_safe(), guest, _peaks(None, None), state)] == ["cores", "memory"]
+
+
+def test_learned_floor_blocks_scale_down() -> None:
+    state = AutoscaleState(floors={"101": {"memory": [6144.0, NOW + 3600], "cores": [3.0, NOW - 1]}})
+    # memory floor still valid, cores floor expired
+    assert _safe_plan(_safe(down_step_percent=100), _idle(), _peaks(100, 0.1), state) == [
+        ("cores", 4, 1), ("memory", 8192, 6144)]
+    state.floors["101"]["cores"] = [3.0, NOW + 3600]
+    assert _safe_plan(_safe(down_step_percent=100), _idle(), _peaks(100, 0.1), state)[0] == ("cores", 4, 3)
+
+
+def test_flap_guard_learns_a_floor() -> None:
+    config = _safe()
+    state = AutoscaleState()
+    down = ScaleAction(guest="ct1", vmid=101, node="node1", resource="memory", old=4096, new=2048,
+                       usage_percent=10, tier="default", reason="")
+    LxcAutoscale.remember_direction(config, state, down, NOW, "x")
+    assert state.last_down == {"101": {"memory": NOW}}
+    up = down.model_copy(update={"old": 2048, "new": 3072})
+    LxcAutoscale.remember_direction(config, state, up, NOW + 86400, "x")
+    assert state.floors["101"]["memory"] == [3072.0, NOW + 86400 + 30 * 86400]
+    # growing long after the scale-down: no floor
+    state2 = AutoscaleState(last_down={"101": {"memory": NOW - 30 * 86400}})
+    LxcAutoscale.remember_direction(config, state2, up, NOW, "x")
+    assert state2.floors == {}
+
+
+def test_fetch_peaks_from_rrd() -> None:
+    from unittest.mock import MagicMock
+    api = MagicMock()
+    api.nodes.return_value.lxc.return_value.rrddata.get.return_value = [
+        {"time": NOW - 100, "mem": 1000 * MB, "cpu": 0.5, "maxcpu": 4},
+        {"time": NOW - 200, "mem": 3000 * MB, "cpu": 0.1, "maxcpu": 4},
+        {"time": NOW - 9 * 86400, "mem": 9000 * MB, "cpu": 1.0, "maxcpu": 4},  # outside the window
+    ]
+    guest = _idle()
+    peak_mb, peak_cores = LxcAutoscale.fetch_peaks(api, _safe(), guest, NOW)
+    assert peak_mb == 3000 and peak_cores == 2.0
+    assert LxcAutoscale.rrd_timeframe(604800) == "week" and LxcAutoscale.rrd_timeframe(86400) == "day"
+    api.nodes.return_value.lxc.return_value.rrddata.get.side_effect = RuntimeError("down")
+    assert LxcAutoscale.fetch_peaks(api, _safe(), guest, NOW) == (None, None)

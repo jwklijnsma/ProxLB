@@ -282,6 +282,21 @@ class Config(BaseModel):
         oom_check_interval: int = Field(default=30, ge=1)
         oom_grow_percent: int = Field(default=50, ge=0)
         oom_lookback: int = Field(default=86400, ge=0)
+        # Safe scale-down: never below the peak usage (memory over `memory_peak_window`,
+        # CPU over `cpu_peak_window`, from the RRD history) times the headroom; only
+        # `cooldown_down` seconds after the last change and `min_uptime_down` seconds
+        # after a (re)start; at most `down_step_percent` per step. A container that
+        # has to grow within `flap_window` after a scale-down keeps that size as its
+        # minimum for `flap_floor_duration` seconds.
+        cooldown_down: int = Field(default=86400, ge=0)
+        min_uptime_down: int = Field(default=86400, ge=0)
+        down_step_percent: int = Field(default=50, ge=1, le=100)
+        memory_peak_window: int = Field(default=604800, ge=0)
+        memory_peak_headroom: float = Field(default=1.3, ge=1.0)
+        cpu_peak_window: int = Field(default=86400, ge=0)
+        cpu_peak_headroom: float = Field(default=1.25, ge=1.0)
+        flap_window: int = Field(default=604800, ge=0)
+        flap_floor_duration: int = Field(default=2592000, ge=0)
         state_file: str = "/var/lib/proxlb/lxc_autoscale.json"
 
     class PowerManagement(BaseModel):
