@@ -32,6 +32,7 @@ balancing:
   parallel_jobs: 1
   live: True
   with_local_disks: True
+  keep_local_disk_cts: True           # Keep containers with a local (non-shared) disk or bind mount on their node
   with_conntrack_state: True
   cpu_overcommit: 2.0                 # Maximum ratio of vCPUs to physical cores per node
   max_node_inflow: 1                  # Maximum number of VMs that may be migrated onto any single node per run

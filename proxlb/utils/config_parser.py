@@ -127,6 +127,7 @@ class Config(BaseModel):
         psi: Optional[Psi] = None
         with_conntrack_state: bool = True
         with_local_disks: bool = True
+        keep_local_disk_cts: bool = True
 
         def threshold(self, method: "Config.Balancing.Resource") -> Optional[int]:
             if method == self.Resource.Cpu:
