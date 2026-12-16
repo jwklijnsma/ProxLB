@@ -103,6 +103,7 @@ class Guests:
         """
         logger.debug("Starting: get_guests.")
         guests: Dict[str, ProxLbData.Guest] = {}
+        local_storages = Guests.get_local_storages(proxmox_api) if proxlb_config.balancing.keep_local_disk_cts else set()
 
         # Guest objects are always only in the scope of a node.
         # Therefore, we need to iterate over all nodes to get all guests.
@@ -219,7 +220,8 @@ class Guests:
                         ha_rules=guest_ha_rules,
                         affinity_groups=Tags.get_affinity_groups(guest_tags, guest_pools, guest_ha_rules, proxlb_config),
                         anti_affinity_groups=Tags.get_anti_affinity_groups(guest_tags, guest_pools, guest_ha_rules, proxlb_config),
-                        ignore=Tags.get_ignore(guest_tags, guest['name'], proxlb_config),
+                        ignore=(Tags.get_ignore(guest_tags, guest['name'], proxlb_config)
+                                or Guests.ct_has_local_disk(proxmox_api, node, guest['vmid'], guest['name'], local_storages, proxlb_config)),
                         node_relationships=Tags.get_node_relationships(guest_tags, nodes, guest_pools, guest_ha_rules, proxlb_config),
                         node_relationships_strict=Pools.get_pool_node_affinity_strictness(proxlb_config, guest_pools),
                         type=GuestType.Ct,
@@ -231,6 +233,53 @@ class Guests:
 
         logger.debug("Finished: get_guests.")
         return guests
+
+    # Storage types that are reachable from every node by design.
+    SHARED_STORAGE_TYPES = frozenset({"nfs", "cifs", "cephfs", "rbd", "glusterfs", "iscsi", "iscsidirect", "pbs"})
+
+    @staticmethod
+    def get_local_storages(proxmox_api: ProxmoxApi) -> set[str]:
+        """
+        Return the names of all cluster storages that are local to a node (not shared).
+
+        A storage counts as shared when it is flagged `shared` or is of a type that is
+        reachable from all nodes by design (NFS, CephFS, RBD, ...). Everything else
+        (dir, lvm, lvmthin, zfspool, ...) is local to the node it is defined on.
+        """
+        local: set[str] = set()
+        try:
+            for storage in proxmox_api.storage.get():
+                if int(storage.get("shared", 0) or 0) == 1 or storage.get("type") in Guests.SHARED_STORAGE_TYPES:
+                    continue
+                local.add(storage["storage"])
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"Could not read storage list, local-disk detection skipped: {error}")
+        return local
+
+    @staticmethod
+    def ct_has_local_disk(proxmox_api: ProxmoxApi, node: str, guest_id: int, name: str, local_storages: set[str], proxlb_config: Config) -> bool:
+        """
+        Check whether a container has a rootfs or mountpoint on node-local storage (or a bind mount).
+
+        Such containers are kept on their current node: a restart-migration would have to copy
+        the whole disk and takes the container down for the duration of it.
+        """
+        if not proxlb_config.balancing.keep_local_disk_cts:
+            return False
+        try:
+            config = proxmox_api.nodes(node).lxc(guest_id).config.get()
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning(f"Could not read config of CT {name}, keeping it on {node} to be safe: {error}")
+            return True
+        for key, value in config.items():
+            if key != "rootfs" and not (key.startswith("mp") and key[2:].isdigit()):
+                continue
+            volume = str(value).split(",", 1)[0]
+            storage = volume.split(":", 1)[0] if ":" in volume else ""
+            if volume.startswith("/") or storage in local_storages:
+                logger.info(f"CT {name} has a local disk ({key}={volume}). It stays on {node} and is not migrated.")
+                return True
+        return False
 
     @staticmethod
     def get_guest_rrd_datasets(proxmox_api: ProxmoxApi, node_name: str, vm_id: int, vm_name: str, guest_type: Config.GuestType) -> 'GuestRrdDatasets':
