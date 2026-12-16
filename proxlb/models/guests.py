@@ -238,7 +238,7 @@ class Guests:
     SHARED_STORAGE_TYPES = frozenset({"nfs", "cifs", "cephfs", "rbd", "glusterfs", "iscsi", "iscsidirect", "pbs"})
 
     @staticmethod
-    def get_local_storages(proxmox_api: ProxmoxApi) -> set:
+    def get_local_storages(proxmox_api: ProxmoxApi) -> set[str]:
         """
         Return the names of all cluster storages that are local to a node (not shared).
 
@@ -246,7 +246,7 @@ class Guests:
         reachable from all nodes by design (NFS, CephFS, RBD, ...). Everything else
         (dir, lvm, lvmthin, zfspool, ...) is local to the node it is defined on.
         """
-        local = set()
+        local: set[str] = set()
         try:
             for storage in proxmox_api.storage.get():
                 if int(storage.get("shared", 0) or 0) == 1 or storage.get("type") in Guests.SHARED_STORAGE_TYPES:
@@ -257,7 +257,7 @@ class Guests:
         return local
 
     @staticmethod
-    def ct_has_local_disk(proxmox_api: ProxmoxApi, node: str, guest_id: int, name: str, local_storages: set, proxlb_config: Config) -> bool:
+    def ct_has_local_disk(proxmox_api: ProxmoxApi, node: str, guest_id: int, name: str, local_storages: set[str], proxlb_config: Config) -> bool:
         """
         Check whether a container has a rootfs or mountpoint on node-local storage (or a bind mount).
 
