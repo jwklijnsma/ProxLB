@@ -487,3 +487,21 @@ def test_fetch_peaks_from_rrd() -> None:
     assert LxcAutoscale.rrd_timeframe(604800) == "week" and LxcAutoscale.rrd_timeframe(86400) == "day"
     api.nodes.return_value.lxc.return_value.rrddata.get.side_effect = RuntimeError("down")
     assert LxcAutoscale.fetch_peaks(api, _safe(), guest, NOW) == (None, None)
+
+
+def test_max_cores_zero_uses_the_cores_of_the_node() -> None:
+    guest = _ct("ct1", 101, cores=4, cpu_percent=100, memory_mb=1024, used_mb=500)
+    assert _plan(_config(), guest) == []  # default max_cores 4
+    config = _config(defaults={"max_cores": 0})
+    assert _plan(config, guest) == [("ct1", "cores", 4, 6)]
+    # the host reservation still applies: 8 cores - 10% = 7
+    assert _plan(config, _ct("ct1", 101, cores=6, cpu_percent=100, memory_mb=1024, used_mb=500),
+                 nodes=_nodes(cores=8)) == [("ct1", "cores", 6, 7)]
+
+
+def test_scale_down_cpu_false_keeps_the_cores_but_memory_still_shrinks() -> None:
+    idle = _ct("ct1", 101, cores=4, cpu_percent=2, memory_mb=4096, used_mb=100)
+    assert ("ct1", "cores", 4, 1) in _plan(_config(), idle)
+    plan = _plan(_config(defaults={"scale_down_cpu": False}), idle)
+    assert not any(resource == "cores" for _, resource, _, _ in plan)
+    assert any(resource == "memory" for _, resource, _, _ in plan)

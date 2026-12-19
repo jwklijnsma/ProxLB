@@ -36,7 +36,7 @@ BUILTIN_LIMITS = Config.LxcAutoscale.Limits(
     memory_upper_threshold=80, memory_lower_threshold=20,
     min_cores=1, max_cores=4, min_memory=512, max_memory=None,
     core_min_increment=1, core_max_increment=2,
-    memory_min_increment=256, min_decrease_chunk=128, scale_down=True,
+    memory_min_increment=256, min_decrease_chunk=128, scale_down=True, scale_down_cpu=True,
     scale_disk=False, disk_upper_threshold=85, disk_target_threshold=70,
     disk_min_increment=2, max_disk=32,
 )
@@ -58,6 +58,7 @@ class Limits(BaseModel):
     memory_min_increment: int
     min_decrease_chunk: int
     scale_down: bool
+    scale_down_cpu: bool
     scale_disk: bool
     disk_upper_threshold: float
     disk_target_threshold: float
@@ -114,11 +115,11 @@ class LxcAutoscale:
     Per container and run:
       * CPU above `cpu_upper_threshold`: add cores (between `core_min_increment`
         and `core_max_increment`, enough to bring the usage back to the middle
-        of both thresholds), up to `max_cores` and the host's cores minus
+        of both thresholds), up to `max_cores` (0 = the cores of the node) and the host's cores minus
         `reserve_cpu_percent`.
       * CPU below `cpu_lower_threshold`: right-size in one step to the fewest
         cores that keep the usage in the middle of both thresholds, down to
-        `min_cores`.
+        `min_cores` (not with `scale_down_cpu: False`).
       * Containers outside `min_cores`/`max_cores`/`max_memory` are brought back
         within those limits (`max_*` is also enforced when `scale_down` is off).
       * Memory above `memory_upper_threshold`: add at least `memory_min_increment`
@@ -262,7 +263,8 @@ class LxcAutoscale:
             cpu_low = cpu_down_percent is not None and cpu_down_percent < limits.cpu_lower_threshold
             target_cpu = (limits.cpu_upper_threshold + limits.cpu_lower_threshold) / 2
             host_cores = max(1, node.cpu.total - math.ceil(node.cpu.total * config.reserve_cpu_percent / 100))
-            max_cores = min(limits.max_cores, host_cores)
+            # max_cores 0 = no own limit: a container may use all cores of its node (minus the reserve)
+            max_cores = host_cores if limits.max_cores <= 0 else min(limits.max_cores, host_cores)
 
             if "cpu_up" not in hold and cpu_percent > limits.cpu_upper_threshold and cores < max_cores:
                 needed = math.ceil(cores * cpu_percent / max(target_cpu, 1)) - cores
@@ -277,7 +279,7 @@ class LxcAutoscale:
                     guest=guest.name, vmid=guest.id, node=guest.node_current, resource="cores", old=cores,
                     new=limits.min_cores, usage_percent=round(cpu_percent, 1), tier=limits.tier,
                     reason=f"cores {cores} < min_cores {limits.min_cores}"))
-            elif "cpu_down" not in hold and (cores > max_cores or (may_shrink and cpu_low
+            elif "cpu_down" not in hold and (cores > max_cores or (may_shrink and limits.scale_down_cpu and cpu_low
                                                                    and cores > limits.min_cores)):
                 # Right-size in one step: the fewest cores that bring the usage
                 # back to the middle of both thresholds, within min/max_cores.
@@ -285,7 +287,7 @@ class LxcAutoscale:
                 cores_in_use = cores * usage / 100
                 needed = math.ceil(cores_in_use * 100 / max(target_cpu, 1))
                 new_cores = min(max(needed, limits.min_cores, 1), max_cores)
-                if not (may_shrink and cpu_low):
+                if not (may_shrink and limits.scale_down_cpu and cpu_low):
                     new_cores = max_cores  # only enforce the limit, never shrink below it
                 else:
                     # never below the peak, the learned minimum or one step down
