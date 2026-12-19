@@ -230,7 +230,7 @@ class Config(BaseModel):
             memory_upper_threshold: Optional[float] = Field(default=None, ge=0, le=100)
             memory_lower_threshold: Optional[float] = Field(default=None, ge=0, le=100)
             min_cores: Optional[int] = Field(default=None, ge=1)
-            max_cores: Optional[int] = Field(default=None, ge=1)
+            max_cores: Optional[int] = Field(default=None, ge=0)   # 0 = the cores of the node the container runs on
             min_memory: Optional[int] = Field(default=None, ge=16)      # MB
             max_memory: Optional[int] = Field(default=None, ge=16)      # MB, None = no limit besides the host
             core_min_increment: Optional[int] = Field(default=None, ge=1)
@@ -238,6 +238,7 @@ class Config(BaseModel):
             memory_min_increment: Optional[int] = Field(default=None, ge=1)  # MB
             min_decrease_chunk: Optional[int] = Field(default=None, ge=1)    # MB
             scale_down: Optional[bool] = None
+            scale_down_cpu: Optional[bool] = None   # False: never lower the cores (memory may still shrink)
             # Disk (rootfs): grown live, never shrunk (LXC volumes cannot shrink online).
             scale_disk: Optional[bool] = None
             disk_upper_threshold: Optional[float] = Field(default=None, ge=1, le=100)
@@ -258,7 +259,7 @@ class Config(BaseModel):
             memory_upper_threshold=80, memory_lower_threshold=20,
             min_cores=1, max_cores=4, min_memory=512, max_memory=None,
             core_min_increment=1, core_max_increment=2,
-            memory_min_increment=256, min_decrease_chunk=128, scale_down=True,
+            memory_min_increment=256, min_decrease_chunk=128, scale_down=True, scale_down_cpu=True,
             scale_disk=False, disk_upper_threshold=85, disk_target_threshold=70,
             disk_min_increment=2, max_disk=32,
         ))

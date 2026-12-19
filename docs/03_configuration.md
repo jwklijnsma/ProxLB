@@ -578,7 +578,7 @@ Tags combine, e.g. `plb_autoscale;plb_autoscale_no_cpu_down;plb_autoscale_no_ram
 | Memory < `memory_lower_threshold` | shrink to the size that keeps the usage in the middle of both thresholds, never below `min_memory`, and only when at least `min_decrease_chunk` MB is freed |
 | Root disk > `disk_upper_threshold` (with `scale_disk: True`) | grow the rootfs live to the size that brings the usage to `disk_target_threshold`, at least `disk_min_increment` GB, never above `max_disk` GB. Skipped when the rootfs storage would keep less than `reserve_disk_percent` free. Disks are **never shrunk** (also not when they are larger than `max_disk`) |
 
-After a change, the container is left alone for `cooldown` seconds. `scale_down: False` only allows growing. Changes are applied live (`PUT /nodes/{node}/lxc/{vmid}/config`, for disks `PUT /nodes/{node}/lxc/{vmid}/resize`, no restart). Disk scaling is off by default (`scale_disk: False`); only the rootfs is grown, mount points are left alone.
+After a change, the container is left alone for `cooldown` seconds. `scale_down: False` only allows growing. `scale_down_cpu: False` only stops lowering the cores (the tag `plb_autoscale_no_cpu_down` does the same per container). `max_cores: 0` removes the own core limit: a container may then grow up to the cores of its node minus `reserve_cpu_percent`. Changes are applied live (`PUT /nodes/{node}/lxc/{vmid}/config`, for disks `PUT /nodes/{node}/lxc/{vmid}/resize`, no restart). Disk scaling is off by default (`scale_disk: False`); only the rootfs is grown, mount points are left alone.
 
 **Live autoscale (every few seconds):** with `interval` (seconds, down to `1`) the ProxLB container's `proxlb-agent` keeps a live autoscale loop running (`proxlb -a --live -j`) next to the normal runs, which then skip autoscaling:
 * every check is **one** `GET /cluster/resources` call (not the full guest scan of a run), so even `interval: 1` is light on the API,
@@ -606,7 +606,7 @@ lxc_autoscale:
     memory_upper_threshold: 80
     memory_lower_threshold: 20
     min_cores: 1
-    max_cores: 4
+    max_cores: 4                # 0 = the cores of the node the container runs on
     min_memory: 512             # MB
     max_memory:                 # MB, empty = only limited by the host
     core_min_increment: 1
@@ -614,6 +614,7 @@ lxc_autoscale:
     memory_min_increment: 256   # MB
     min_decrease_chunk: 128     # MB
     scale_down: True
+    scale_down_cpu: True        # False: never lower the cores (memory can still shrink)
     scale_disk: False           # grow the rootfs when it fills up (never shrinks)
     disk_upper_threshold: 85    # % used that triggers growing
     disk_target_threshold: 70   # % used after growing
